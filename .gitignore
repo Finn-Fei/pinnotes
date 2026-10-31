@@ -1,0 +1,42 @@
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.venv/
+venv/
+env/
+*.egg-info/
+
+# ---- 构建产物（exe 走 Releases 上传，不进 git）----
+build/
+build_*/
+dist/
+dist_*/
+*.spec.bak
+*.pdb
+
+# ---- 用户数据与日志（含个人便签内容，绝不上传）----
+notes_data.json
+notes_data.json.tmp
+notes_data.json.corrupt-*
+notes_error.log
+notes_error.log.old
+_*.json
+_pyz.bin
+_*.txt
+
+# ---- 编辑器 / 系统 ----
+.vscode/
+.idea/
+*.swp
+Thumbs.db
+Desktop.ini
+.DS_Store
+_debug.spec
+_*.py
+_*.png
+_*.txt
+_pyz.bin
+*.spec
+!pinnotes.spec
