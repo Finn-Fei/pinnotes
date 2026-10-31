@@ -1010,35 +1010,43 @@ class Note:
         except Exception:
             pass
         has_sel = bool(t.tag_ranges("sel"))
-        m = tk.Menu(t, tearoff=0, font=("微软雅黑", 9))
-        m.add_command(label="撤销  Ctrl+Z",
-                      command=lambda: t.event_generate("<<Undo>>"))
-        m.add_command(label="重做  Ctrl+Y",
-                      command=lambda: t.event_generate("<<Redo>>"))
-        m.add_separator()
-        m.add_command(label="剪切  Ctrl+X", command=lambda: t.event_generate("<<Cut>>"),
-                      state="normal" if has_sel else "disabled")
-        m.add_command(label="复制  Ctrl+C", command=lambda: t.event_generate("<<Copy>>"),
-                      state="normal" if has_sel else "disabled")
-        m.add_command(label="粘贴  Ctrl+V", command=lambda: t.event_generate("<<Paste>>"))
-        m.add_command(label="删除", command=lambda: t.delete("sel.first", "sel.last"),
-                      state="normal" if has_sel else "disabled")
-        m.add_separator()
-        m.add_command(label="全选  Ctrl+A",
-                      command=lambda: (t.tag_add("sel", "1.0", "end-1c"), "break")[1])
-        m.add_separator()
-        sub = tk.Menu(m, tearoff=0, font=("微软雅黑", 9))
+
+        def op(fn):
+            return lambda: fn()
+
+        items = [
+            ("撤销  Ctrl+Z", lambda: t.event_generate("<<Undo>>")),
+            ("重做  Ctrl+Y", lambda: t.event_generate("<<Redo>>")),
+            (None, None),
+            ("剪切  Ctrl+X", (lambda: t.event_generate("<<Cut>>")) if has_sel else None),
+            ("复制  Ctrl+C", (lambda: t.event_generate("<<Copy>>")) if has_sel else None),
+            ("粘贴  Ctrl+V", lambda: t.event_generate("<<Paste>>")),
+            ("删除", (lambda: t.delete("sel.first", "sel.last")) if has_sel else None),
+            (None, None),
+            ("全选  Ctrl+A", lambda: t.tag_add("sel", "1.0", "end-1c")),
+            (None, None),
+            ("—— 便签颜色 ——", None),
+        ]
         for name in COLORS:
             mark = " ●" if name == self.color_name else ""
-            sub.add_command(label="便签颜色 " + name + mark,
-                            command=lambda v=name: (self.set_color(v), self.app.save(0)))
-        m.add_cascade(label="便签颜色", menu=sub)
-        m.add_command(label="便签列表", command=self.app.toggle_list)
-        m.add_command(label="新建便签", command=self.app.spawn)
-        m.add_separator()
-        m.add_command(label="隐藏此便签", command=lambda: self.app.hide(self))
-        self._popup(m, event)
+            items.append(("    " + name + mark,
+                          (lambda v=name: (self.set_color(v), self.app.save(0)))))
+        items.extend([
+            (None, None),
+            ("便签列表", self.app.toggle_list),
+            ("新建便签", self.app.spawn),
+            (None, None),
+            ("隐藏此便签", lambda: self.app.hide(self)),
+        ])
+        self._show_dropdown(items, event, min_w=190)
         return "break"
+
+    @staticmethod
+    def _alive_widget(w):
+        try:
+            return bool(w.winfo_exists())
+        except Exception:
+            return False
 
     # ---------- 工具：hover / tooltip / 下拉菜单 ----------
     def _hover(self, widget, base_bg, hover_bg):
@@ -1084,20 +1092,94 @@ class Note:
         widget.bind("<Leave>", hide, add="+")
         widget.bind("<Button-1>", hide, add="+")
 
+    def _close_dropdown(self):
+        d = getattr(self, "_dropdown", None)
+        if d is not None:
+            try:
+                d.destroy()
+            except Exception:
+                pass
+            self._dropdown = None
+
+    def _show_dropdown(self, items, event, min_w=120):
+        """自绘下拉面板（Toplevel 实现）。
+
+        不使用 tk.Menu / tk_popup：本程序的便签窗口是 overrideredirect、
+        root 长期处于 withdraw 状态，这种形态下 tk_popup 在 Windows 上
+        不会进入模态事件循环（实测 0.0005 秒即返回），菜单随即失效或
+        无法接收点击 —— 正是「菜单看得见、点了没反应」的根因。
+        自绘 Toplevel 能完全掌控生命周期与点击响应。
+
+        items: [(文本, 回调)]；文本为 None 表示分隔线；
+               回调为 None 表示仅作标题（无动作）。
+        """
+        self._close_dropdown()
+        c = self._c()
+        top = tk.Toplevel(self.win)
+        top.overrideredirect(True)
+        top.attributes("-topmost", True)
+        top.configure(bg=c["border"])
+
+        body = tk.Frame(top, bg=c["bar"])
+        body.pack(fill="both", expand=True, padx=1, pady=1)
+
+        def close(_e=None):
+            try:
+                top.destroy()
+            except Exception:
+                pass
+            if getattr(self, "_dropdown", None) is top:
+                self._dropdown = None
+
+        for label, cb in items:
+            if label is None:
+                tk.Frame(body, bg=c["border"], height=1).pack(fill="x", pady=3)
+                continue
+            row = tk.Label(body, text=label, bg=c["bar"], fg=c["fg"],
+                           font=("微软雅黑", 9), anchor="w", padx=10, pady=4)
+            row.pack(fill="x")
+
+            def pick(_e, f=cb):
+                close()
+                if f is not None:
+                    try:
+                        f()
+                    except Exception as ex:
+                        log("菜单项执行失败: %r" % (ex,))
+
+            row.bind("<Button-1>", pick)
+            row.bind("<Enter>", lambda e, r=row: r.config(bg=c["hover"]))
+            row.bind("<Leave>", lambda e, r=row: r.config(bg=c["bar"]))
+
+        top.update_idletasks()
+        w = max(min_w, top.winfo_reqwidth())
+        h = top.winfo_reqheight()
+        x, y = event.x_root, event.y_root
+        sw = self.win.winfo_screenwidth()
+        sh = self.win.winfo_screenheight()
+        if x + w > sw - 4:
+            x = max(4, sw - w - 4)
+        if y + h > sh - 4:
+            y = max(4, y - h - 4)
+        top.geometry("%dx%d+%d+%d" % (w, h, x, y))
+        self._dropdown = top
+        return top
+
     def _menu_btn(self, parent, icon, options, on_pick, current,
                   font=("Segoe UI", 11), c=None, pad=4):
+        """下拉按钮：点击后弹出「自绘」选项面板（不用 tk.Menu）。"""
         c = c or self._c()
         lbl = tk.Label(parent, text=icon, bg=c["bar"], fg=c["fg"],
                        cursor="hand2", font=font, padx=pad, pady=2)
         self._hover(lbl, c["bar"], c["hover"])
 
         def popup(event):
-            m = tk.Menu(lbl, tearoff=0, font=("微软雅黑", 9))
+            items = []
             for opt in options:
                 mark = " ●" if opt == current() else ""
-                m.add_command(label=opt + mark,
-                              command=lambda o=opt: (on_pick(o), self.app.save(0)))
-            self._popup(m, event)
+                items.append((opt + mark,
+                              (lambda o=opt: (on_pick(o), self.app.save(0)))))
+            self._show_dropdown(items, event, min_w=140)
             return "break"
 
         lbl.bind("<Button-1>", popup)
@@ -1137,48 +1219,39 @@ class Note:
         self._refresh_pin()
 
     def _overflow_menu(self, event):
-        m = tk.Menu(self.win, tearoff=0, font=("微软雅黑", 9))
         cur = self._sel_format()
+        items = []
         for i, (tag, label) in enumerate((("bold", "加粗"), ("italic", "倾斜"),
                                           ("underline", "下划线"))):
-            m.add_command(label=("✓ " if cur[i] else "    ") + label,
-                          command=lambda t=tag: self.toggle(t))
-        m.add_separator()
-        sub_f = tk.Menu(m, tearoff=0, font=("微软雅黑", 9))
+            items.append((("✓ " if cur[i] else "    ") + label,
+                          (lambda t=tag: self.toggle(t))))
+        items.append((None, None))
+
+        # 字号
+        items.append((("—— 字号（当前 %dpt）——" % self.font_size), None))
         for s in FONT_SIZES:
             mark = " ●" if s == self.font_size else ""
-            sub_f.add_command(label="%dpt%s" % (s, mark),
-                              command=lambda v=s: self.set_font_size(v))
-        m.add_cascade(label="字号", menu=sub_f)
-        sub_fam = tk.Menu(m, tearoff=0, font=("微软雅黑", 9))
+            items.append(("    %dpt%s" % (s, mark),
+                          (lambda v=s: self.set_font_size(v))))
+        items.append((None, None))
+
+        # 字体
+        items.append(("—— 字体（当前 %s）——" % self.font_family, None))
         for fam in self.app.fonts:
             mark = " ●" if fam == self.font_family else ""
-            sub_fam.add_command(label=fam + mark,
-                                command=lambda v=fam: self.set_font_family(v))
-        m.add_cascade(label="字体", menu=sub_fam)
-        sub_c = tk.Menu(m, tearoff=0, font=("微软雅黑", 9))
+            items.append(("    " + fam + mark,
+                          (lambda v=fam: self.set_font_family(v))))
+        items.append((None, None))
+
+        # 便签颜色
+        items.append(("—— 便签颜色 ——", None))
         for name in COLORS:
             mark = " ●" if name == self.color_name else ""
-            sub_c.add_command(label=name + mark,
-                              command=lambda v=name: self.set_color(v))
-        m.add_cascade(label="便签颜色", menu=sub_c)
-        self._popup(m, event)
-        return "break"
+            items.append(("    " + name + mark,
+                          (lambda v=name: self.set_color(v))))
 
-    def _popup(self, menu, event):
-        """统一弹出菜单：tk_popup 是模态的，返回后菜单已 unpost，可安全销毁。
-        不销毁会累积 Tcl 控件与命令（每次右键/点下拉都新建一个 Menu）。"""
-        try:
-            menu.tk_popup(event.x_root, event.y_root)
-        finally:
-            try:
-                menu.grab_release()
-            except Exception:
-                pass
-            try:
-                menu.destroy()
-            except Exception:
-                pass
+        self._show_dropdown(items, event, min_w=170)
+        return "break"
 
     # ---------- 状态刷新 ----------
     def _refresh_pin(self):
@@ -1364,6 +1437,155 @@ if __name__ == "__main__":
             log("提示框失败: %r" % (e,))
         focus_existing_instance()
         sys.exit(3)          # 用非 0 退出码区分"被互斥锁拦截"与"正常退出"
+
+    # ---- 字体自检：PINNOTES_FONT_SELFTEST=1 时运行一次并退出 ----
+    # 用于在【打包后的 exe 环境】里验证字体/字号是否真正生效（源码环境测不出差异）
+    if os.environ.get("PINNOTES_FONT_SELFTEST"):
+        try:
+            _app = App()
+            _n = _app.notes[0]
+            _app.root.update()
+            _n.win.update()
+
+            def _report(tag):
+                try:
+                    import tkinter.font as _tf
+                    wf = _tf.Font(font=_n.text.cget("font"))
+                    line = "%-14s widget: family=%s size=%s | font_family=%s font_size=%s" % (
+                        tag, wf.actual("family"), wf.actual("size"),
+                        _n.font_family, _n.font_size)
+                    # 逐个格式 tag 的字体
+                    for _k, _name in list(FMT_TAG.items())[:2]:
+                        try:
+                            _t = _tf.Font(font=_n.text.tag_cget(_name, "font"))
+                            line += " | tag%s=%s/%s" % (_name[-3:], _t.actual("family"), _t.actual("size"))
+                        except Exception as _e:
+                            line += " | tag%s=ERR:%r" % (_name[-3:], _e)
+                    log(line)
+                except Exception as _e:
+                    log("%s 读取失败: %r" % (tag, _e))
+
+            log("=== 字体自检开始 ===")
+            log("可用字体数: %d -> %s" % (len(_app.fonts), _app.fonts))
+            _report("初始")
+
+            for _fam in ("宋体", "楷体"):
+                if _fam not in _app.fonts:
+                    log("跳过 %s（不可用）" % _fam)
+                    continue
+                try:
+                    _n.set_font_family(_fam)
+                    _app.root.update()
+                    _report("切%s" % _fam)
+                except Exception as _e:
+                    log("set_font_family(%s) 异常: %r" % (_fam, _e))
+
+            for _sz in (20, 28):
+                try:
+                    _n.set_font_size(_sz)
+                    _app.root.update()
+                    _report("字号%d" % _sz)
+                except Exception as _e:
+                    log("set_font_size(%d) 异常: %r" % (_sz, _e))
+
+            # 关键：验证「带格式 tag 的文本」是否会跟随变化
+            try:
+                _n.text.tag_add(FMT_TAG[(1, 0, 0)], "1.0", "end")
+                _n.set_font_family("黑体")
+                _app.root.update()
+                import tkinter.font as _tf2
+                _tf3 = _tf2.Font(font=_n.text.tag_cget(FMT_TAG[(1, 0, 0)], "font"))
+                log("全文本加粗后切黑体 -> fmt100 family=%s size=%s" % (
+                    _tf3.actual("family"), _tf3.actual("size")))
+            except Exception as _e:
+                log("格式 tag 跟随测试异常: %r" % (_e,))
+
+            log("=== 字体自检结束 ===")
+
+            # ---- 下拉链路自检：完整走一遍 点击按钮 → 面板出现 → 点选项 → 生效 ----
+            try:
+                log("=== 下拉链路自检 ===")
+
+                class _Ev(object):
+                    pass
+
+                def _open_and_pick(menu_widget, keyword, label_text):
+                    """打开下拉并点选含 keyword 的项，返回 (面板是否出现, 选项文本, 是否命中)"""
+                    ev = _Ev()
+                    ev.x_root = menu_widget.winfo_rootx() + 5
+                    ev.y_root = menu_widget.winfo_rooty() + 15
+                    menu_widget.event_generate("<Button-1>", x=3, y=3,
+                                               rootx=ev.x_root, rooty=ev.y_root)
+                    _app.root.update()
+                    dd = getattr(_n, "_dropdown", None)
+                    appeared = bool(dd and dd.winfo_exists())
+                    if not appeared:
+                        log("%s: 面板未出现 -> FAIL" % label_text)
+                        return False, None, False
+
+                    rows = []
+
+                    def _walk(w):
+                        for ch in w.winfo_children():
+                            if isinstance(ch, tk.Label) and ch.cget("text"):
+                                rows.append(ch)
+                            _walk(ch)
+
+                    _walk(dd)
+                    texts = [r.cget("text") for r in rows]
+                    tgt = next((r for r in rows if keyword in r.cget("text")), None)
+                    if tgt is None:
+                        log("%s: 面板项=%r 未找到 %r -> FAIL" % (label_text, texts[:6], keyword))
+                        return True, None, False
+
+                    # 关键：先把文本取出来。点击会触发 destroy，之后 cget 会抛
+                    # TclError: invalid command name（控件已销毁）
+                    target_text = tgt.cget("text")
+                    tx = tgt.winfo_rootx() + 5
+                    ty = tgt.winfo_rooty() + 5
+                    hit = _n.win.winfo_containing(tx, ty)
+                    hit_ok = (hit is tgt)
+                    tgt.event_generate("<Button-1>", x=5, y=5, rootx=tx, rooty=ty)
+                    _app.root.update()
+                    _n.win.update()
+                    log("%s: 面板项数=%d 目标=%r 命中=%s" % (
+                        label_text, len(rows), target_text,
+                        "OK" if hit_ok else "被拦截:%r" % (hit,)))
+                    return True, target_text, hit_ok
+
+                # 颜色：必须选一个与当前不同的颜色，否则 set_color 会因“未变化”直接返回
+                _before = _n.color_name
+                _pick_name = next((c for c in COLORS if c != _before), None)
+                _ok, _picked, _hit = _open_and_pick(_n.color_menu, _pick_name, "颜色下拉")
+                log("颜色: %s -> %s（目标=%s）| 面板=%s 命中=%s | 结果=%s" % (
+                    _before, _n.color_name, _pick_name, _ok, _hit,
+                    "PASS" if _n.color_name != _before else "FAIL"))
+
+                # 字体
+                _before = _n.font_family
+                _ok, _picked, _hit = _open_and_pick(_n.family_menu, "宋体", "字体下拉")
+                log("字体: %s -> %s | 面板=%s 命中=%s | 结果=%s" % (
+                    _before, _n.font_family, _ok, _hit,
+                    "PASS" if _n.font_family != _before else "FAIL"))
+
+                # 字号
+                _before = _n.font_size
+                _ok, _picked, _hit = _open_and_pick(_n.font_menu, "18pt", "字号下拉")
+                log("字号: %s -> %s | 面板=%s 命中=%s | 结果=%s" % (
+                    _before, _n.font_size, _ok, _hit,
+                    "PASS" if _n.font_size != _before else "FAIL"))
+
+                log("=== 下拉链路自检结束 ===")
+            except Exception as _e:
+                import traceback as _tb
+                log("下拉链路自检异常: %r\n%s" % (_e, _tb.format_exc()))
+
+            _app.root.destroy()
+        except Exception as _e:
+            import traceback
+            log("自检崩溃: %r\n%s" % (_e, traceback.format_exc()))
+        sys.exit(0)
+
     try:
         App().run()
     except Exception as e:

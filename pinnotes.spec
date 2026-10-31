@@ -62,7 +62,7 @@ pyz = PYZ(a.pure, a.zipped_data, cipher=block_cipher)
 
 exe = EXE(
     pyz, a.scripts, a.binaries, a.datas, [],
-    name='钉子便签v3.6',
+    name='钉子便签v4.0',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
