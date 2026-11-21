@@ -19,6 +19,8 @@ dist_*/
 # ---- 用户数据与日志（含个人便签内容，绝不上传）----
 notes_data.json
 notes_data.json.tmp
+notes_data.json.recovered
+notes_data.json.recovered.tmp
 notes_data.json.corrupt-*
 notes_error.log
 notes_error.log.old

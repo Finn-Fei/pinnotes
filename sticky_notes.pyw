@@ -12,6 +12,7 @@
 import json
 import os
 import re
+import shutil
 import sys
 import time
 import tkinter as tk
@@ -19,7 +20,7 @@ from tkinter import font as tkfont
 
 # 版本号单一来源：面板标题、FindWindowW 找窗串、打包产物名均引用此常量，
 # 发版时只改这一处（审查 01-L1/03-W14/04-M1：原先三处硬编码 v3.0 与对外 v4.0 漂移）。
-APP_VERSION = "4.0.1"
+APP_VERSION = "4.1.0"
 
 # DPI 感知（必须在创建 Tk 之前）：避免 125%/150% 缩放下文字发虚、跨屏坐标漂移
 try:
@@ -45,9 +46,12 @@ def resource_path(name):
                 return p
     return None
 
-# 单实例互斥锁：两个进程同时写 notes_data.json 会互相覆盖导致丢便签
+# 单实例互斥锁：两个进程同时写 notes_data.json 会互相覆盖导致丢便签。
+# 03-W05：Local\ + 数据目录哈希 → 同会话同目录互斥（保数据），跨会话/跨目录放行（保可用）。
 _MUTEX_HANDLE = None
-MUTEX_NAME = "Global\\PinNotes_StickyNotes_SingleInstance"
+import hashlib as _hashlib
+MUTEX_NAME = "Local\\PinNotes_%s" % _hashlib.sha1(
+    os.path.abspath(APP_DIR).encode("utf-8")).hexdigest()[:16]
 
 
 def acquire_single_instance():
@@ -73,18 +77,29 @@ def acquire_single_instance():
 
 
 def focus_existing_instance():
-    """尝试把已运行的窗口提到前台（尽力而为，不保证成功）。"""
+    """尝试把已运行的窗口提到前台（尽力而为，不保证成功）。
+    03-W04：标题去版本号前缀匹配；类名兜底只取可见窗口，避免唤出隐藏便签/它程序。"""
     try:
         import ctypes
         u = ctypes.windll.user32
         u.FindWindowW.restype = ctypes.c_void_p
         hwnd = u.FindWindowW(None, "便签列表 · v%s" % APP_VERSION)
         if not hwnd:
-            # 便签窗口无标题，退而求其次按类名找
-            hwnd = u.FindWindowW("TkTopLevel", None)
+            # 枚举本类名窗口，仅取可见者（隐藏便签/tooltip 不唤出）
+            found = []
+            EnumWindowsProc = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+            def cb(h, l):
+                buf = ctypes.create_unicode_buffer(64)
+                u.GetClassNameW(h, buf, 64)
+                if buf.value == "TkTopLevel" and u.IsWindowVisible(h):
+                    found.append(h)
+                return True
+            u.EnumWindows(EnumWindowsProc(cb), 0)
+            hwnd = found[0] if found else None
         if hwnd:
             u.ShowWindow(hwnd, 9)       # SW_RESTORE
-            u.SetForegroundWindow(hwnd)
+            if not u.SetForegroundWindow(hwnd):
+                u.FlashWindow(hwnd, True)   # 前台锁失败时闪烁提示
     except Exception:
         pass
 
@@ -101,25 +116,25 @@ def log(msg):
 
 COLORS = {
     "黄色": {"bg": "#fff7ae", "fg": "#3d3a2a", "bar": "#f5e98c",
-             "border": "#e3d27b", "hover": "#eee394"},
+             "border": "#8a7a2e", "hover": "#eee394"},
     "绿色": {"bg": "#c9f2c7", "fg": "#2e4630", "bar": "#a8e3a4",
-             "border": "#92cb92", "hover": "#98d697"},
+             "border": "#4f7a52", "hover": "#98d697"},
     "蓝色": {"bg": "#c3e0f9", "fg": "#2a3d4d", "bar": "#9fcdf2",
-             "border": "#86b6da", "hover": "#8fc0e8"},
+             "border": "#4a6f8f", "hover": "#8fc0e8"},
     "粉色": {"bg": "#fbd1e0", "fg": "#4d2f3d", "bar": "#f2aec9",
-             "border": "#d88bac", "hover": "#ec98bc"},
+             "border": "#8f5570", "hover": "#ec98bc"},
     "深色": {"bg": "#2d3238", "fg": "#e8e8e8", "bar": "#22262b",
-             "border": "#4a4f55", "hover": "#353b42"},
+             "border": "#7d858d", "hover": "#353b42"},
 }
 FONT_SIZES = [9, 10, 11, 12, 14, 16, 18, 20]
 CANDIDATE_FONTS = ["微软雅黑", "等线", "宋体", "黑体", "楷体", "仿宋",
                    "新宋体", "幼圆", "Segoe UI", "Consolas", "Arial"]
 NOTE_MIN_W, NOTE_MIN_H = 300, 220
-DEFAULT_W, DEFAULT_H = 455, 455
+DEFAULT_W, DEFAULT_H = 480, 455
 # 无障碍：白字在 #4a90d9 上对比度仅 3.34:1（AA 需 4.5:1），改用更深蓝 5.17:1
 ACTIVE_BG = "#2f6fb5"
 ACTIVE_FG = "#ffffff"
-WIDE_BAR_MIN = 360
+WIDE_BAR_MIN = 480   # 宽版标题栏总宽≈460+边框，断点上调保证🎨不被裁（v4.1 实测）
 
 # 局部格式 tag：bit = (bold, italic, underline)，7 种非空组合
 FMT_KEYS = [(b, i, u) for b in (0, 1) for i in (0, 1) for u in (0, 1) if (b or i or u)]
@@ -138,6 +153,62 @@ def available_fonts():
     return got or ["微软雅黑"]
 
 
+_CN_DIG = "零一二三四五六七八九"
+
+
+def _cn2int(t):
+    """中文数字(1–99)→int；无法解析返回 None。"""
+    if not t or any(ch not in _CN_DIG[1:] + "十" for ch in t):
+        return None
+    if "十" in t:
+        a, _, b = t.partition("十")
+        tens = _CN_DIG.index(a) if a else 1
+        ones = _CN_DIG.index(b) if b else 0
+        return tens * 10 + ones
+    if len(t) == 1:
+        return _CN_DIG.index(t)
+    return None
+
+
+def _int2cn(n):
+    """int(1–99)→中文数字。"""
+    if n < 10:
+        return _CN_DIG[n]
+    tens, ones = divmod(n, 10)
+    s = ("" if tens == 1 else _CN_DIG[tens]) + "十"
+    if ones:
+        s += _CN_DIG[ones]
+    return s
+
+
+def next_num(t):
+    """序号递增纯函数（01-M1：支持1–99，消除十九/九十 IndexError，可离线单测）。"""
+    if t.isdigit():
+        return str(int(t) + 1)
+    v = _cn2int(t)
+    if v is None or v >= 99:
+        return t
+    return _int2cn(v + 1)
+
+
+def virtual_screen_rect():
+    """虚拟桌面总矩形 (vx, vy, vw, vh)，覆盖所有显示器（含负坐标副屏）。
+    修复 03-W02/W03：原先只用主屏 winfo_screen* 判定越界/避让，副屏便签被误归位、菜单飞主屏。
+    非 Windows 或 API 失败时回退主屏尺寸。"""
+    try:
+        import ctypes
+        u = ctypes.windll.user32
+        vx = u.GetSystemMetrics(76)   # SM_XVIRTUALSCREEN
+        vy = u.GetSystemMetrics(77)   # SM_YVIRTUALSCREEN
+        vw = u.GetSystemMetrics(78)   # SM_CXVIRTUALSCREEN
+        vh = u.GetSystemMetrics(79)   # SM_CYVIRTUALSCREEN
+        if vw > 0 and vh > 0:
+            return vx, vy, vw, vh
+    except Exception:
+        pass
+    return 0, 0, 1920, 1080
+
+
 # ---------------------------------------------------------------- 应用管理器
 class App:
     """集中管理便签生命周期、防抖持久化、退出。"""
@@ -145,6 +216,9 @@ class App:
     def __init__(self):
         self.root = tk.Tk()
         self.root.withdraw()
+        # 01-H3：.pyw/冻结 exe 无控制台，Tk 回调异常默认走 stderr 不可见。
+        # 重定向到 log()，让事件回调里的真实 bug 有落盘痕迹。
+        self.root.report_callback_exception = self._on_callback_exception
         ico = resource_path("icon.ico")
         if ico:
             try:
@@ -157,17 +231,62 @@ class App:
         self._refresh_job = None
         self._list_panel = None
         self._warned = False
+        self._load_degraded = False   # 02-D03/D10：加载不完整时禁止全量覆写
+        self._raw_records = []        # 原始存档记录，供降级时合并保留
         self.tray = None
         self.fonts = available_fonts()
+        # 02-D14：清理上次崩溃残留的孤儿 .tmp（正常写盘会 replace 消耗）
+        for _t in (DATA_FILE + ".tmp", DATA_FILE + ".recovered.tmp"):
+            try:
+                if os.path.exists(_t):
+                    os.remove(_t)
+            except Exception:
+                pass
         self._load()
         # 用业务状态（visible 字段）判断，而非 winfo_viewable()：
         # mainloop 之前所有 Toplevel 都未映射，viewable 恒为 0，会导致每次都误弹面板。
         if self.notes and not any(n.visible for n in self.notes):
             self.toggle_list()
 
+    def _on_callback_exception(self, exc, val, tb):
+        import traceback
+        log("回调异常: %r\n%s" % (val, "".join(traceback.format_exception(exc, val, tb))))
+
     # ---------- 数据 ----------
+    def _backup_corrupt(self):
+        """把当前存档另存为 .corrupt-时间戳（记录级损坏也备份，02-D02）。"""
+        try:
+            if os.path.exists(DATA_FILE):
+                bak = DATA_FILE + ".corrupt-%s" % time.strftime("%Y%m%d-%H%M%S")
+                shutil.copy2(DATA_FILE, bak)
+                log("存档已备份到 %s" % bak)
+                return True
+        except Exception as e:
+            log("备份存档失败: %r" % (e,))
+        return False
+
+    @staticmethod
+    def _valid_run(r):
+        """runs 单条结构校验：[str, str, 三位0/1串]（02-D01/D16）。"""
+        return (isinstance(r, (list, tuple)) and len(r) == 3
+                and isinstance(r[0], str) and isinstance(r[1], str)
+                and isinstance(r[2], str) and len(r[2]) == 3
+                and set(r[2]) <= {"0", "1"})
+
+    def _sanitize(self, d):
+        """加载前结构校验：text 必须 str；runs 逐条校验，非法只丢该 run 保留 text。"""
+        d = dict(d)
+        if not isinstance(d.get("text", ""), str):
+            d["text"] = ""
+        runs = d.get("runs") or []
+        if not isinstance(runs, list):
+            runs = []
+        d["runs"] = [r for r in runs if self._valid_run(r)]
+        return d
+
     def _load(self):
         data = []
+        read_ok = True
         if os.path.exists(DATA_FILE):
             try:
                 with open(DATA_FILE, "r", encoding="utf-8") as f:
@@ -175,25 +294,32 @@ class App:
                 if not isinstance(data, list):
                     raise ValueError("存档根节点不是数组")
             except Exception as e:
-                # 读失败绝不能静默重置后覆盖：先把坏文件另存，给用户留后路
+                read_ok = False
                 log("读取存档失败: %r" % (e,))
-                try:
-                    bak = DATA_FILE + ".corrupt-%s" % time.strftime("%Y%m%d-%H%M%S")
-                    os.replace(DATA_FILE, bak)
-                    log("损坏存档已备份到 %s" % bak)
-                except Exception:
-                    pass
+                if not self._backup_corrupt():
+                    # 02-D03：读失败且备份失败→禁止后续全量覆写，避免覆盖可保全文件
+                    self._load_degraded = True
                 data = []
-        if not data:
-            data = [Note.default_state()]
-        for d in data:
+        self._raw_records = data if isinstance(data, list) else []
+        skipped = 0
+        for d in self._raw_records:
+            if not isinstance(d, dict):
+                skipped += 1
+                log("跳过非对象记录（类型=%s，内容不记日志以防泄露）" % type(d).__name__)
+                continue
             try:
-                if isinstance(d, dict):
-                    self.spawn(d)
+                self.spawn(self._sanitize(d))
             except Exception as e:
-                log("跳过损坏便签记录: %r / %r" % (d, e))
-        if not self.notes:      # 全部坏掉时兜底，保证有窗口可用
+                skipped += 1
+                log("跳过损坏便签记录: %r（text 不记日志）" % (e,))
+        if skipped:
+            # 02-D02：记录级损坏先备份再兜底，避免首存覆盖原档
+            self._backup_corrupt()
+            self._load_degraded = True
+        if not self.notes:
             self.spawn(Note.default_state())
+            if self._raw_records:
+                self._load_degraded = True
 
     def save(self, delay_ms=500):
         """防抖保存：停止输入 500ms 后写盘；另有 5s 硬上限，避免长文连续输入永不落盘。"""
@@ -225,10 +351,17 @@ class App:
                 except Exception as e:
                     log("序列化便签失败（保留在内存）: %r" % (e,))
                     continue
-            tmp = DATA_FILE + ".tmp"
+            # 02-D03/D10：加载降级时不覆写原档，改写到旁路 recovered 文件，保留原数据
+            target = DATA_FILE + ".recovered" if self._load_degraded else DATA_FILE
+            tmp = target + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(payload, f, ensure_ascii=False, indent=1)
-            os.replace(tmp, DATA_FILE)   # 原子写，避免断电留半个文件
+                f.flush()
+                os.fsync(f.fileno())   # 02-D05：刷到磁盘，断电不丢已写内容
+            os.replace(tmp, target)   # 同卷原子替换
+            if self._load_degraded and not self._warned:
+                self._warned = True
+                log("加载降级：本次保存写入旁路文件 %s，原档未覆盖" % target)
         except Exception as e:
             log("写盘失败: %r" % (e,))
             if not self._warned:
@@ -248,11 +381,10 @@ class App:
     def spawn(self, state=None):
         if state is None:
             state = Note.default_state()
-            # 级联偏移但夹取在可视区域内，避免第 N 张便签跑到屏幕外
-            sw = self.root.winfo_screenwidth()
-            sh = self.root.winfo_screenheight()
-            ox = min(240 + 30 * len(self.notes), max(0, sw - 480))
-            oy = min(200 + 30 * len(self.notes), max(0, sh - 400))
+            # 级联偏移但夹取在虚拟桌面内，避免第 N 张便签跑到屏幕外（03-W03）
+            vx, vy, vw, vh = virtual_screen_rect()
+            ox = min(vx + 240 + 30 * len(self.notes), max(vx, vx + vw - 480))
+            oy = min(vy + 200 + 30 * len(self.notes), max(vy, vy + vh - 400))
             state["x"], state["y"] = ox, oy
         n = Note(self, state)
         self.notes.append(n)
@@ -273,8 +405,18 @@ class App:
                 self.toggle_list()
         self.refresh_list()
 
-    def remove(self, note):
-        """列表中 🗑：真正删除。destroy 失败也必须继续走保存/刷新分支。"""
+    def remove(self, note, confirmed=False):
+        """列表中 🗑：真正删除。05-C2：默认先确认，防误触不可恢复损失。"""
+        if not confirmed:
+            from tkinter import messagebox
+            preview = (note.preview_text() or "（空白便签）")[:30]
+            parent = self._list_panel if (self._list_panel and
+                                          self._list_panel.winfo_exists()) else self.root
+            if not messagebox.askyesno(
+                    "钉子便签 · 删除确认",
+                    "确定永久删除这张便签？\n\n「%s」\n\n删除后不可恢复。" % preview,
+                    parent=parent):
+                return
         if note in self.notes:
             self.notes.remove(note)
         try:
@@ -470,7 +612,8 @@ class App:
             # 用守护线程跑 run()：run_detached 在 Windows 上会往主线程投递
             # WM_QUIT，把 Tk 的 mainloop 顶出来（实测 mainloop 2 秒后即返回）。
             import threading
-            threading.Thread(target=self.tray.run, daemon=True).start()
+            self._tray_thread = threading.Thread(target=self.tray.run, daemon=True)
+            self._tray_thread.start()
             log("托盘已启动(thread)")
         except Exception as e:
             log("托盘启动失败: %r" % (e,))
@@ -480,6 +623,10 @@ class App:
         try:
             if getattr(self, "tray", None):
                 self.tray.stop()
+                # 03-W07：等待托盘线程收尾（NIM_DELETE），防退出残留幽灵图标
+                t = getattr(self, "_tray_thread", None)
+                if t is not None:
+                    t.join(timeout=1.0)
                 self.tray = None
         except Exception:
             pass
@@ -495,7 +642,6 @@ class NoteListPanel(tk.Toplevel):
         super().__init__(app.root)
         self.app = app
         self.title("便签列表 · v%s" % APP_VERSION)
-        self.geometry("%dx%d+80+80" % (self.W, self.H))
         self.configure(bg="#1e2126")
         self.attributes("-topmost", True)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -509,16 +655,39 @@ class NoteListPanel(tk.Toplevel):
         head = tk.Frame(self, bg="#16181d", height=44)
         head.pack(fill="x")
         head.pack_propagate(False)
-        tk.Label(head, text="📋 所有便签", bg="#16181d", fg="#e8e8e8",
-                 font=("微软雅黑", 11, "bold")).pack(side="left", padx=12)
-        self._btn(head, "退出程序", "#a93226",
-                  lambda: self.app.quit(reason="list_panel_quit_button")).pack(side="right", padx=6, pady=8)
+        self.head_lbl = tk.Label(head, text="📋 所有便签", bg="#16181d", fg="#e8e8e8",
+                                 font=("微软雅黑", 11, "bold"))
+        self.head_lbl.pack(side="left", padx=12)
+        self._btn(head, "退出程序", "#a93226", self._confirm_quit).pack(side="right", padx=6, pady=8)
         self._btn(head, "＋ 新建", "#2f6fb5",
                   lambda: (self.app.spawn(), self.refresh())).pack(side="right", padx=6, pady=8)
 
-        self.body = tk.Frame(self, bg="#1e2126")
-        self.body.pack(expand=True, fill="both", padx=8, pady=8)
+        # 05-C1：滚动容器，便签再多也全部可达；高度随内容自适应（上限=工作区）
+        wrap = tk.Frame(self, bg="#1e2126")
+        wrap.pack(expand=True, fill="both", padx=8, pady=8)
+        self.canvas = tk.Canvas(wrap, bg="#1e2126", highlightthickness=0, bd=0)
+        self.vsb = tk.Scrollbar(wrap, orient="vertical", command=self.canvas.yview)
+        self.body = tk.Frame(self.canvas, bg="#1e2126")
+        self._body_id = self.canvas.create_window((0, 0), window=self.body, anchor="nw")
+        self.canvas.configure(yscrollcommand=self.vsb.set)
+        self.canvas.pack(side="left", fill="both", expand=True)
+        self.body.bind("<Configure>", lambda e: self.canvas.configure(
+            scrollregion=self.canvas.bbox("all")))
+        self.canvas.bind("<Configure>", lambda e: self.canvas.itemconfigure(
+            self._body_id, width=e.width))
+        self.canvas.bind_all("<MouseWheel>", self._wheel)
         self.refresh()
+
+    def _wheel(self, e):
+        try:
+            self.canvas.yview_scroll(int(-1 * (e.delta / 120)), "units")
+        except Exception:
+            pass
+
+    def _confirm_quit(self):
+        from tkinter import messagebox
+        if messagebox.askyesno("钉子便签 · 退出", "保存并退出整个程序？", parent=self):
+            self.app.quit(reason="list_panel_quit_button")
 
     def _btn(self, parent, text, bg, cmd):
         return tk.Button(parent, text=text, command=cmd, bg=bg, fg="#ffffff",
@@ -526,18 +695,35 @@ class NoteListPanel(tk.Toplevel):
                          relief="flat", font=("微软雅黑", 9), padx=10, cursor="hand2")
 
     def _on_close(self):
+        try:
+            self.canvas.unbind_all("<MouseWheel>")
+        except Exception:
+            pass
         self.app._list_panel = None
         self.destroy()
 
     def refresh(self):
         for w in self.body.winfo_children():
             w.destroy()
+        n = len(self.app.notes)
+        self.head_lbl.config(text="📋 所有便签 (%d)" % n)   # 05-C1：头部计数
         if not self.app.notes:
             tk.Label(self.body, text="（暂无便签）", bg="#1e2126",
                      fg="#a0a0a0").pack(pady=20)
-            return
-        for i, n in enumerate(self.app.notes, 1):
-            self._row(i, n)
+        else:
+            for i, note in enumerate(self.app.notes, 1):
+                self._row(i, note)
+        self.body.update_idletasks()
+        req = self.body.winfo_reqheight()
+        vx, vy, vw, vh = virtual_screen_rect()
+        max_h = vh - 120
+        h = min(max(req + 16, 120), max_h)
+        need = req > max_h
+        if need:
+            self.vsb.pack(side="right", fill="y")
+        else:
+            self.vsb.pack_forget()
+        self.geometry("%dx%d+80+80" % (self.W, h + 60))
 
     def _row(self, idx, note):
         c = COLORS.get(note.color_name, COLORS["黄色"])
@@ -594,11 +780,13 @@ class NoteListPanel(tk.Toplevel):
                 note.win.attributes("-topmost", True)
             note.win.lift()
             if not note.pinned:
-                note.win.after(150, lambda: note.alive() and
+                # 01-M3：回落前校验 pinned，避免 150ms 内用户置顶后被错误回落
+                note.win.after(150, lambda: note.alive() and not note.pinned and
                                note.win.attributes("-topmost", False))
             note.text.focus_force()     # 焦点给正文，用户可直接打字
         except Exception as e:
             log("唤回便签失败: %r" % (e,))
+        self.app.save(0)   # 01-L2：唤回即落盘 visible，崩溃不丢"已显示"状态
         self.refresh()
 
 
@@ -637,10 +825,12 @@ class Note:
             gw, gh, gx, gy = DEFAULT_W, DEFAULT_H, 220, 220
         gw = max(NOTE_MIN_W, min(gw, 4000))
         gh = max(NOTE_MIN_H, min(gh, 4000))
-        sw, sh = w.winfo_screenwidth(), w.winfo_screenheight()
-        # 完全在屏幕外（拔掉副屏/历史异常坐标）则归位到主屏
-        if gx + 100 < 0 or gy + 60 < 0 or gx > sw - 60 or gy > sh - 40:
+        vx, vy, vw, vh = virtual_screen_rect()
+        # 完全在虚拟桌面外（拔掉副屏/历史异常坐标）才归位；副屏合法坐标保留（03-W02）
+        if gx + 100 < vx or gy + 60 < vy or gx > vx + vw - 60 or gy > vy + vh - 40:
             gx, gy = 220, 200
+        # 01-H1：加载即播种几何缓存，隐藏便签自动保存不再被重置为默认
+        self._geo = (gx, gy, gw, gh)
         w.geometry("%dx%d+%d+%d" % (gw, gh, gx, gy))
         w.minsize(NOTE_MIN_W, NOTE_MIN_H)
         if not self.visible:
@@ -673,7 +863,7 @@ class Note:
         inner = tk.Frame(self.win, bg=c["bg"])
         inner.pack(expand=True, fill="both", padx=1, pady=1)
 
-        bar = tk.Frame(inner, bg=c["bar"], height=32)
+        bar = tk.Frame(inner, bg=c["bar"], height=36)
         bar.pack(fill="x", side="top")
         bar.pack_propagate(False)
         self.bar = bar
@@ -731,17 +921,17 @@ class Note:
                 b.configure(font=f)
             b.bind("<Button-1>", lambda e, t=tag: self.toggle(t))
             self._hover(b, c["bar"], c["hover"])
-            self._tip(b, {"bold": "加粗 (Ctrl+B)", "italic": "倾斜 (Ctrl+I)",
+            self._tip(b, {"bold": "加粗 (Ctrl+B)", "italic": "斜体 (Ctrl+I)",
                           "underline": "下划线 (Ctrl+U)"}[tag])
             self.fmt_btns[tag] = b
 
         # 字号
         self.font_menu = self._menu_btn(
-            bar, "A", ["%dpt" % s for s in FONT_SIZES],
+            bar, "%d▾" % self.font_size, ["%dpt" % s for s in FONT_SIZES],
             lambda v: self.set_font_size(int(v[:-2])),
             current=lambda: "%dpt" % self.font_size,
             font=("Segoe UI", 10, "bold"), c=c)
-        self._tip(self.font_menu, "字号")
+        self._tip(self.font_menu, "字号（当前 %dpt）" % self.font_size)
 
         # 字体族（第4项：设置字体）
         self.family_menu = self._menu_btn(
@@ -771,6 +961,7 @@ class Note:
         for w in (bar, self.title_lbl):
             w.bind("<ButtonPress-1>", self._drag_start)
             w.bind("<B1-Motion>", self._drag_move)
+            w.bind("<ButtonRelease-1>", self._drag_end)
 
         # 正文
         self.text = tk.Text(inner, bg=c["bg"], fg=c["fg"], insertbackground=c["fg"],
@@ -782,16 +973,26 @@ class Note:
                             inactiveselectbackground=ACTIVE_BG,
                             exportselection=False)
         self.text.pack(expand=True, fill="both", padx=2, pady=(0, 4))
+        # 05-M1：空态占位提示（聚焦即消失），灰度保证可读
+        self._ph = tk.Label(self.text, text="输入或粘贴内容…\n首行加粗可作为标题",
+                            bg=c["bg"], fg="#8a8a8a", font=self._base_font(),
+                            anchor="nw", justify="left")
+        self._ph.place(x=14, y=10)
+        self._ph.bind("<Button-1>", lambda e: self.text.focus_set())
+        self.text.bind("<FocusIn>", lambda e: self._update_placeholder(), add="+")
+        self.text.bind("<FocusOut>", lambda e: self._update_placeholder(), add="+")
         self._init_tags()
         self.text.configure(font=self._base_font())   # 双保险：确保基准字体生效
         self._refresh_fmt_buttons()   # 必须在 text 创建后调用（此前依赖异常吞没）
 
         # 缩放手柄
         self.grip = tk.Label(inner, text="◢", bg=c["bg"], fg=c["fg"],
-                             cursor="sizing", font=("Segoe UI", 9))
+                             cursor="sizing", font=("Segoe UI", 12),
+                             width=2, height=1, padx=2, pady=2)
         self.grip.place(relx=1.0, rely=1.0, anchor="se")
         self.grip.bind("<ButtonPress-1>", self._resize_start)
         self.grip.bind("<B1-Motion>", self._resize_move)
+        self.grip.bind("<ButtonRelease-1>", self._resize_end)
 
     # ---------- 文本绑定与格式 tag ----------
     def _bind_text(self):
@@ -804,8 +1005,16 @@ class Note:
         t.bind("<Control-i>", lambda e: self.toggle("italic"))
         t.bind("<Control-u>", lambda e: self.toggle("underline"))
         t.bind("<Control-l>", lambda e: (self.app.toggle_list(), "break")[1])
+        # 05-H4：应用级快捷键，键盘用户可新建/隐藏/置顶/菜单
+        t.bind("<Control-n>", lambda e: (self.app.spawn(), "break")[1])
+        t.bind("<Control-h>", lambda e: (self.app.hide(self), "break")[1])
+        t.bind("<Control-p>", lambda e: (self.toggle_pin(), "break")[1])
+        t.bind("<Escape>", lambda e: (self._close_dropdown(), "break")[1])
         t.bind("<Return>", self._auto_number)
         t.bind("<Tab>", lambda e: (t.insert("insert", "    "), "break")[1])
+        # 05-H4：键盘焦点环（≥3:1），焦点可见
+        t.configure(highlightthickness=2, highlightbackground=self._c()["border"],
+                    highlightcolor=ACTIVE_BG)
 
     def _init_tags(self):
         """为 7 种格式组合预建 tag。"""
@@ -929,6 +1138,10 @@ class Note:
         self.font_size = size
         self._reconfigure_tags()   # 全局字号：基准字体 + 全部格式 tag 同步
         self._refresh_fmt_buttons()
+        try:
+            self.font_menu.config(text="%d▾" % size)   # 05-M3：按钮显示当前字号
+        except Exception:
+            pass
         self.app.save(0)
 
     def set_font_family(self, family):
@@ -961,8 +1174,30 @@ class Note:
                     self.text.tag_add(FMT_TAG[key], "insert-1c", "insert")
         except Exception as e:
             log("输入格式校正失败: %r" % (e,))
+        self._update_placeholder()
+        self._update_title()
         self.app.save()
         self.app.refresh_list_throttled()
+
+    def _update_placeholder(self):
+        try:
+            empty = not self.text.get("1.0", "end-1c").strip()
+            focused = self.text is self.win.focus_get()
+            if empty and not focused:
+                self._ph.place(x=14, y=10)
+            else:
+                self._ph.place_forget()
+        except Exception:
+            pass
+
+    def _update_title(self):
+        # 05-M4：标题栏中部显示首行（便签身份），而非恒定应用名
+        try:
+            first = self.text.get("1.0", "1.0 lineend").strip()
+            self.title_lbl.config(text=(first[:12] + "…") if len(first) > 12
+                                  else (first or "钉子便签"))
+        except Exception:
+            pass
 
     # ---------- 自动编号（沿用） ----------
     def _auto_number(self, event):
@@ -972,7 +1207,7 @@ class Note:
         except Exception:
             return None
         # 半角点号后必须跟空白（排除 "1.5米"），中文顿号/括号可直接跟内容
-        m = re.match(r"^(\s*)([\(（]?)(\d+|[一二三四五六七八九十]+)([\.\、\)）])(?(3)\s*|(?=(\s|$)))", line)
+        m = re.match(r"^(\s*)([\(（]?)(\d+|[一二三四五六七八九十]+)([\.\、\)）])\s*", line)
         if not m:
             return None
         # 数字 + 半角句点：若后面紧跟数字（1.5），不视为列表
@@ -982,21 +1217,6 @@ class Note:
                 return None
         indent, bracket, token, sep = m.group(1), m.group(2), m.group(3), m.group(4)
         rest = line[m.end():]
-
-        def next_num(t):
-            if t.isdigit():
-                return str(int(t) + 1)
-            cn = "一二三四五六七八九"
-            if t == "十":
-                return "十一"
-            if t in cn:
-                i = cn.index(t)
-                return "十" if i == 8 else cn[i + 1]
-            if t.startswith("十") and len(t) == 2 and t[1] in cn:
-                return "十" + cn[cn.index(t[1]) + 1]
-            if len(t) == 2 and t[0] in cn and t[1] == "十":
-                return cn[cn.index(t[0]) + 1] + "十"
-            return t
 
         if not rest.strip():
             self.text.delete(idx, "insert lineend")
@@ -1016,17 +1236,21 @@ class Note:
             pass
         has_sel = bool(t.tag_ranges("sel"))
 
-        def op(fn):
-            return lambda: fn()
+        # 02-D04：菜单编辑路径不产生 KeyRelease，须显式触发保存，否则崩溃窗口内丢失
+        def ed(fn):
+            def wrapper():
+                fn()
+                self.app.save(0)
+            return wrapper
 
         items = [
-            ("撤销  Ctrl+Z", lambda: t.event_generate("<<Undo>>")),
-            ("重做  Ctrl+Y", lambda: t.event_generate("<<Redo>>")),
+            ("撤销  Ctrl+Z", ed(lambda: t.event_generate("<<Undo>>"))),
+            ("重做  Ctrl+Y", ed(lambda: t.event_generate("<<Redo>>"))),
             (None, None),
-            ("剪切  Ctrl+X", (lambda: t.event_generate("<<Cut>>")) if has_sel else None),
-            ("复制  Ctrl+C", (lambda: t.event_generate("<<Copy>>")) if has_sel else None),
-            ("粘贴  Ctrl+V", lambda: t.event_generate("<<Paste>>")),
-            ("删除", (lambda: t.delete("sel.first", "sel.last")) if has_sel else None),
+            ("剪切  Ctrl+X", ed(lambda: t.event_generate("<<Cut>>")) if has_sel else ("剪切  Ctrl+X", None, True)),
+            ("复制  Ctrl+C", (lambda: t.event_generate("<<Copy>>")) if has_sel else ("复制  Ctrl+C", None, True)),
+            ("粘贴  Ctrl+V", ed(lambda: t.event_generate("<<Paste>>"))),
+            ("删除  Del", ed(lambda: t.delete("sel.first", "sel.last")) if has_sel else ("删除  Del", None, True)),
             (None, None),
             ("全选  Ctrl+A", lambda: t.tag_add("sel", "1.0", "end-1c")),
             (None, None),
@@ -1100,10 +1324,17 @@ class Note:
     def _close_dropdown(self):
         d = getattr(self, "_dropdown", None)
         if d is not None:
-            try:
-                d.destroy()
-            except Exception:
-                pass
+            fn = getattr(self, "_dropdown_close", None)
+            if fn:
+                try:
+                    fn()
+                except Exception:
+                    pass
+            else:
+                try:
+                    d.destroy()
+                except Exception:
+                    pass
             self._dropdown = None
 
     def _show_dropdown(self, items, event, min_w=120):
@@ -1115,8 +1346,9 @@ class Note:
         无法接收点击 —— 正是「菜单看得见、点了没反应」的根因。
         自绘 Toplevel 能完全掌控生命周期与点击响应。
 
-        items: [(文本, 回调)]；文本为 None 表示分隔线；
-               回调为 None 表示仅作标题（无动作）。
+        items: (文本, 回调) 或 (文本, 回调, 置灰)；文本为 None 表示分隔线；
+               回调为 None 表示仅作标题（无动作）；置灰=True 显示为禁用灰项。
+        01-M7：点击外部/Esc 关闭；05-H1：限高+内部滚动；03-W03：虚拟桌面避让。
         """
         self._close_dropdown()
         c = self._c()
@@ -1128,7 +1360,20 @@ class Note:
         body = tk.Frame(top, bg=c["bar"])
         body.pack(fill="both", expand=True, padx=1, pady=1)
 
+        # 内部滚动容器：内容超高时出滚动条，保证所有项可达（05-H1）
+        canvas = tk.Canvas(body, bg=c["bar"], highlightthickness=0, bd=0)
+        vsb = tk.Scrollbar(body, orient="vertical", command=canvas.yview)
+        inner = tk.Frame(canvas, bg=c["bar"])
+        inner_id = canvas.create_window((0, 0), window=inner, anchor="nw")
+        canvas.configure(yscrollcommand=vsb.set)
+        nav = []   # (row, pick) 可键盘导航项
+
         def close(_e=None):
+            try:
+                canvas.unbind_all("<MouseWheel>")
+                top.unbind_all("<Button-1>")
+            except Exception:
+                pass
             try:
                 top.destroy()
             except Exception:
@@ -1136,14 +1381,21 @@ class Note:
             if getattr(self, "_dropdown", None) is top:
                 self._dropdown = None
 
-        for label, cb in items:
+        for item in items:
+            disabled = False
+            if len(item) == 3:
+                label, cb, disabled = item
+            else:
+                label, cb = item
             if label is None:
-                tk.Frame(body, bg=c["border"], height=1).pack(fill="x", pady=3)
+                tk.Frame(inner, bg=c["border"], height=1).pack(fill="x", pady=3)
                 continue
-            row = tk.Label(body, text=label, bg=c["bar"], fg=c["fg"],
+            fg = "#8a8a8a" if disabled else c["fg"]
+            row = tk.Label(inner, text=label, bg=c["bar"], fg=fg,
                            font=("微软雅黑", 9), anchor="w", padx=10, pady=4)
             row.pack(fill="x")
-
+            if disabled or cb is None:
+                continue   # 置灰/标题项不绑定点击
             def pick(_e, f=cb):
                 close()
                 if f is not None:
@@ -1151,23 +1403,76 @@ class Note:
                         f()
                     except Exception as ex:
                         log("菜单项执行失败: %r" % (ex,))
-
             row.bind("<Button-1>", pick)
             row.bind("<Enter>", lambda e, r=row: r.config(bg=c["hover"]))
             row.bind("<Leave>", lambda e, r=row: r.config(bg=c["bar"]))
+            nav.append((row, pick))
 
-        top.update_idletasks()
-        w = max(min_w, top.winfo_reqwidth())
-        h = top.winfo_reqheight()
+        inner.update_idletasks()
+        req_h = inner.winfo_reqheight()
+        req_w = inner.winfo_reqwidth()
+        vx, vy, vw, vh = virtual_screen_rect()
+        max_h = vh - 24                      # 限高：不超过虚拟桌面工作区
+        h = min(req_h, max_h)
+        need_scroll = req_h > max_h
+        if need_scroll:
+            vsb.pack(side="right", fill="y")
+        canvas.pack(side="left", fill="both", expand=True)
+        canvas.configure(scrollregion=(0, 0, req_w, req_h))
+        canvas.itemconfigure(inner_id, width=max(req_w, min_w - 2))
+        # 滚轮支持
+        def _wheel(e):
+            canvas.yview_scroll(int(-1 * (e.delta / 120)), "units")
+        canvas.bind_all("<MouseWheel>", _wheel)
+
+        w = max(min_w, req_w + (16 if need_scroll else 0)) + 2
         x, y = event.x_root, event.y_root
-        sw = self.win.winfo_screenwidth()
-        sh = self.win.winfo_screenheight()
-        if x + w > sw - 4:
-            x = max(4, sw - w - 4)
-        if y + h > sh - 4:
-            y = max(4, y - h - 4)
-        top.geometry("%dx%d+%d+%d" % (w, h, x, y))
+        if x + w > vx + vw - 4:
+            x = max(vx + 4, vx + vw - w - 4)
+        if y + h > vy + vh - 4:
+            y = max(vy + 4, y - h - 4)       # 向上翻转，保证底部项可达
+        top.geometry("%dx%d+%d+%d" % (w, h + 2, x, y))
+
+        # 01-M7：Esc 与点击外部关闭（面板内不关闭；便签/桌面/它窗点击均关闭）
+        top.bind("<Escape>", close)
+        def _toplevel(w):
+            try:
+                return w.winfo_toplevel()
+            except Exception:
+                return None
+        def _outside(e):
+            tl = _toplevel(e.widget)
+            if tl is top:
+                return                      # 面板内点击不关闭
+            close()
+        top.bind_all("<Button-1>", _outside, add="+")
+        # 05-H4：方向键移动高亮、Enter 触发、Esc 关闭（键盘可达）
+        state = {"idx": -1}
+        def _hl(i):
+            for j, (r, _f) in enumerate(nav):
+                r.config(bg=c["hover"] if j == i else c["bar"])
+            if 0 <= i < len(nav):
+                canvas.yview_moveto(max(0.0, (nav[i][0].winfo_y() - 4) /
+                                        max(1, req_h)))
+        def _key(e):
+            if not nav:
+                return
+            if e.keysym in ("Down", "Up"):
+                d = 1 if e.keysym == "Down" else -1
+                state["idx"] = (state["idx"] + d) % len(nav)
+                _hl(state["idx"])
+                return "break"
+            if e.keysym in ("Return", "space"):
+                if 0 <= state["idx"] < len(nav):
+                    nav[state["idx"]][1](None)
+                return "break"
+        top.bind("<Down>", _key)
+        top.bind("<Up>", _key)
+        top.bind("<Return>", _key)
+        top.bind("<space>", _key)
+        top.focus_set()
         self._dropdown = top
+        self._dropdown_close = close
         return top
 
     def _menu_btn(self, parent, icon, options, on_pick, current,
@@ -1175,7 +1480,7 @@ class Note:
         """下拉按钮：点击后弹出「自绘」选项面板（不用 tk.Menu）。"""
         c = c or self._c()
         lbl = tk.Label(parent, text=icon, bg=c["bar"], fg=c["fg"],
-                       cursor="hand2", font=font, padx=pad, pady=2)
+                       cursor="hand2", font=font, padx=pad + 3, pady=4)
         self._hover(lbl, c["bar"], c["hover"])
 
         def popup(event):
@@ -1226,7 +1531,7 @@ class Note:
     def _overflow_menu(self, event):
         cur = self._sel_format()
         items = []
-        for i, (tag, label) in enumerate((("bold", "加粗"), ("italic", "倾斜"),
+        for i, (tag, label) in enumerate((("bold", "加粗"), ("italic", "斜体"),
                                           ("underline", "下划线"))):
             items.append((("✓ " if cur[i] else "    ") + label,
                           (lambda t=tag: self.toggle(t))))
@@ -1292,13 +1597,22 @@ class Note:
             self._moved = True
         if not hasattr(self, "_dx"):
             return
-        self.win.geometry("+%d+%d" % (event.x_root - self._dx,
-                                      event.y_root - self._dy))
+        nx, ny = event.x_root - self._dx, event.y_root - self._dy
+        self.win.geometry("+%d+%d" % (nx, ny))
+        # 01-M2：拖动即更新几何缓存，隐藏/崩溃不丢位置
+        g = self._geo
+        self._geo = (nx, ny, g[2], g[3])
+
+    def _drag_end(self, event):
+        if getattr(self, "_moved", False):
+            self.app.save(0)
 
     def _release_pin(self, event):
         """图钉松手：未拖动才算「单击」→ 切换置顶。"""
         if not getattr(self, "_moved", False):
             self.toggle_pin()
+        else:
+            self.app.save(0)
         self._press_xy = None
         self._moved = False
 
@@ -1306,6 +1620,8 @@ class Note:
         """列表按钮松手：未拖动才打开列表（拖动时不应误触）。"""
         if not getattr(self, "_moved", False):
             self.app.toggle_list()
+        else:
+            self.app.save(0)
         self._press_xy = None
         self._moved = False
 
@@ -1335,8 +1651,8 @@ class Note:
             if sel:
                 self.text.tag_add("sel", sel[0], sel[1])
             self.text.yview_moveto(yview)
-        except Exception:
-            pass
+        except Exception as e:
+            log("换色恢复光标/选区/滚动失败: %r" % (e,))
         self.text.edit_reset()
         self._refresh_fmt_buttons()
         self.app.save(0)
@@ -1346,9 +1662,14 @@ class Note:
         self._rw, self._rh = self.win.winfo_width(), self.win.winfo_height()
 
     def _resize_move(self, event):
-        self.win.geometry("%dx%d" % (
-            max(NOTE_MIN_W, self._rw + event.x_root - self._rx),
-            max(NOTE_MIN_H, self._rh + event.y_root - self._ry)))
+        nw = max(NOTE_MIN_W, self._rw + event.x_root - self._rx)
+        nh = max(NOTE_MIN_H, self._rh + event.y_root - self._ry)
+        self.win.geometry("%dx%d" % (nw, nh))
+        g = self._geo
+        self._geo = (g[0], g[1], nw, nh)   # 01-M2：缩放即更新缓存
+
+    def _resize_end(self, event):
+        self.app.save(0)
 
     def close(self):
         self.app.hide(self)
@@ -1391,7 +1712,8 @@ class Note:
         for name, key in TAG_TO_KEY.items():
             try:
                 ranges = self.text.tag_ranges(name)
-            except Exception:
+            except Exception as e:
+                log("导出格式 tag 失败 %s: %r" % (name, e))
                 continue
             for i in range(0, len(ranges), 2):
                 out.append([str(ranges[i]), str(ranges[i + 1]), "%d%d%d" % key])
@@ -1404,8 +1726,8 @@ class Note:
         for start, end, bits in runs:
             try:
                 self.text.tag_add("fmt%s" % bits, start, end)
-            except Exception:
-                pass
+            except Exception as e:
+                log("恢复格式 tag 失败 %s[%s:%s]: %r" % (bits, start, end, e))
         self._pending_runs = None
 
     def _restore(self, s):
@@ -1415,6 +1737,8 @@ class Note:
         self._pending_runs = s.get("runs") or []
         self._restore_tags()
         self.text.edit_reset()
+        self._update_placeholder()
+        self._update_title()
 
     @staticmethod
     def default_state():
@@ -1446,11 +1770,21 @@ if __name__ == "__main__":
     # ---- 字体自检：PINNOTES_FONT_SELFTEST=1 时运行一次并退出 ----
     # 用于在【打包后的 exe 环境】里验证字体/字号是否真正生效（源码环境测不出差异）
     if os.environ.get("PINNOTES_FONT_SELFTEST"):
+        # 01-H2：自检强制隔离数据源，绝不加载/写回用户真实存档
+        import tempfile
+        _iso = tempfile.mkdtemp(prefix="pinnotes_selftest_")
+        DATA_FILE = os.path.join(_iso, "notes_data.json")
+        LOG_FILE = os.path.join(_iso, "notes_error.log")
+        with open(DATA_FILE, "w", encoding="utf-8") as _f:
+            json.dump([Note.default_state()], _f, ensure_ascii=False)
+        _fails = []
         try:
             _app = App()
             _n = _app.notes[0]
+            _n.win.deiconify()          # 自检须映射窗口，否则按钮 rootx=0 点击落空
             _app.root.update()
             _n.win.update()
+            _app.root.update_idletasks()
 
             def _report(tag):
                 try:
@@ -1510,6 +1844,11 @@ if __name__ == "__main__":
             # ---- 下拉链路自检：完整走一遍 点击按钮 → 面板出现 → 点选项 → 生效 ----
             try:
                 log("=== 下拉链路自检 ===")
+                # 充分泵事件循环，确保标题栏按钮完成映射（否则 rootx=0 点击落空）
+                for _ in range(10):
+                    _app.root.update()
+                    _n.win.update()
+                    time.sleep(0.03)
 
                 class _Ev(object):
                     pass
@@ -1562,34 +1901,48 @@ if __name__ == "__main__":
                 _before = _n.color_name
                 _pick_name = next((c for c in COLORS if c != _before), None)
                 _ok, _picked, _hit = _open_and_pick(_n.color_menu, _pick_name, "颜色下拉")
+                _r = _n.color_name != _before
                 log("颜色: %s -> %s（目标=%s）| 面板=%s 命中=%s | 结果=%s" % (
                     _before, _n.color_name, _pick_name, _ok, _hit,
-                    "PASS" if _n.color_name != _before else "FAIL"))
+                    "PASS" if _r else "FAIL"))
+                if not (_r and _hit):
+                    _fails.append("color")
 
                 # 字体
                 _before = _n.font_family
                 _ok, _picked, _hit = _open_and_pick(_n.family_menu, "宋体", "字体下拉")
+                _r = _n.font_family != _before
                 log("字体: %s -> %s | 面板=%s 命中=%s | 结果=%s" % (
                     _before, _n.font_family, _ok, _hit,
-                    "PASS" if _n.font_family != _before else "FAIL"))
+                    "PASS" if _r else "FAIL"))
+                if not (_r and _hit):
+                    _fails.append("family")
 
                 # 字号
                 _before = _n.font_size
                 _ok, _picked, _hit = _open_and_pick(_n.font_menu, "18pt", "字号下拉")
+                _r = _n.font_size != _before
                 log("字号: %s -> %s | 面板=%s 命中=%s | 结果=%s" % (
                     _before, _n.font_size, _ok, _hit,
-                    "PASS" if _n.font_size != _before else "FAIL"))
+                    "PASS" if _r else "FAIL"))
+                if not (_r and _hit):
+                    _fails.append("size")
 
                 log("=== 下拉链路自检结束 ===")
             except Exception as _e:
                 import traceback as _tb
                 log("下拉链路自检异常: %r\n%s" % (_e, _tb.format_exc()))
+                _fails.append("dropdown-crash")
 
             _app.root.destroy()
         except Exception as _e:
             import traceback
             log("自检崩溃: %r\n%s" % (_e, traceback.format_exc()))
-        sys.exit(0)
+            _fails.append("crash")
+        # 01-M9：结构化摘要 + 退出码门禁（失败非0），供 CI/打包脚本判定
+        log("SELFTEST_SUMMARY %s" % json.dumps(
+            {"fails": _fails, "pass": not _fails}, ensure_ascii=False))
+        sys.exit(1 if _fails else 0)
 
     try:
         App().run()
