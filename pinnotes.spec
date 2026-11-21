@@ -1,6 +1,11 @@
 # -*- mode: python ; coding: utf-8 -*-
 # 精简体：剔除 OpenSSL（libcrypto/libssl）与无用 Tcl 数据，便签不需要网络/加密
 import os
+import re
+
+# 版本号单一来源：从 sticky_notes.pyw 的 APP_VERSION 读取，避免与源码漂移（03-W14）
+_src = open(os.path.join(SPECPATH, 'sticky_notes.pyw'), encoding='utf-8').read()
+APP_VERSION = re.search(r'APP_VERSION\s*=\s*"([^"]+)"', _src).group(1)
 
 block_cipher = None
 
@@ -62,7 +67,7 @@ pyz = PYZ(a.pure, a.zipped_data, cipher=block_cipher)
 
 exe = EXE(
     pyz, a.scripts, a.binaries, a.datas, [],
-    name='钉子便签v4.0',
+    name='钉子便签v%s' % APP_VERSION,
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

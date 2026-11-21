@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 """
-钉子便签 PinNotes v3.0
+钉子便签 PinNotes
 类似 Windows 便签 + 真正钉在桌面最上层。
+版本号单一来源见下方 APP_VERSION（面板标题/找窗串/打包名均引用它）。
 • 选区级富文本（B/I/U 只作用于选中文本）
 • 标题栏任意区域可拖动（含图钉标签）
 • 右键菜单：撤销/剪切/复制/粘贴/全选
@@ -15,6 +16,10 @@ import sys
 import time
 import tkinter as tk
 from tkinter import font as tkfont
+
+# 版本号单一来源：面板标题、FindWindowW 找窗串、打包产物名均引用此常量，
+# 发版时只改这一处（审查 01-L1/03-W14/04-M1：原先三处硬编码 v3.0 与对外 v4.0 漂移）。
+APP_VERSION = "4.0.1"
 
 # DPI 感知（必须在创建 Tk 之前）：避免 125%/150% 缩放下文字发虚、跨屏坐标漂移
 try:
@@ -73,7 +78,7 @@ def focus_existing_instance():
         import ctypes
         u = ctypes.windll.user32
         u.FindWindowW.restype = ctypes.c_void_p
-        hwnd = u.FindWindowW(None, "便签列表 · v3.0")
+        hwnd = u.FindWindowW(None, "便签列表 · v%s" % APP_VERSION)
         if not hwnd:
             # 便签窗口无标题，退而求其次按类名找
             hwnd = u.FindWindowW("TkTopLevel", None)
@@ -489,7 +494,7 @@ class NoteListPanel(tk.Toplevel):
     def __init__(self, app):
         super().__init__(app.root)
         self.app = app
-        self.title("便签列表 · v3.0")
+        self.title("便签列表 · v%s" % APP_VERSION)
         self.geometry("%dx%d+80+80" % (self.W, self.H))
         self.configure(bg="#1e2126")
         self.attributes("-topmost", True)
