@@ -50,6 +50,7 @@
 - **U16 .tmp 恢复**：启动孤儿 `.tmp` 不再无条件 `os.remove`，校验为合法 JSON list 则转 `.recovered` 供合并（再由 U2 逻辑接管），失败才备份 `.corrupt-<ts>` 后删。为什么：崩溃窗口内 `.tmp` 已 fsync 可能比主档更新，直接删会销毁已保存内容。验证：U16 断言——崩溃 `.tmp` 内容被合并 / `.tmp` 已清理。
 
 **UI 可达性**
+- **置顶按钮指针误导修复**：`pin_btn` 的 `cursor` 由移动四箭头 `fleur` 改为手型 `hand2`，并补 tooltip「单击切换置顶；按住可拖动窗口」。为什么：置顶按钮既是操作按钮（单击切置顶）又复用为拖动把手，四箭头是"拖动"暗示，会让用户误以为它只能拖不能点。列表/关闭/新建等操作按钮均为 `hand2`，置顶按钮是唯一例外，现统一。拖动能力改由 tooltip 告知，不牺牲可发现性。验证：真实运行断言 7 项全过（指针=hand2 / 有 tooltip / 单击切置顶 / 拖动移窗 / 拖动不误触切置顶）；exe 冒烟门禁 pass:true。
 - **冒烟门禁回归修复（U5 收尾）**：打包 exe 跑 `PINNOTES_FONT_SELFTEST=1` 时 color/family/size 三项"面板未出现"FAIL。根因：修 U5 上调 `WIDE_BAR_MIN` 480→520 后，默认窗宽 `DEFAULT_W=480 < 520` 使新便签掉进紧凑模式，三键被收进"···"溢出菜单，自检无法直接点击。经用户拍板将 `DEFAULT_W` 同步 480→520（只改新建默认值，已有用户窗口尺寸不受影响），默认窗口回到宽模式、三键直接显示。验证：exe 冒烟门禁退出码 0、`SELFTEST_SUMMARY {"fails":[],"pass":true}` 三项全 PASS；效果级断言 28 项 + 既有回归 21 项复验全过。体积 11.03 MB（与 v4.1.0 持平）。
 - **U3 占位叠印**：`set_color` 在 `_refresh_fmt_buttons()` 后调用 `_update_placeholder()`。为什么：重建 UI 后 `_ph` 默认 place，非空正文被占位文字叠印。验证：U3 断言——`set_color` 调用链含 `_update_placeholder` / 有正文时不显示占位。
 - **U4 列表末行超屏**：`NoteListPanel.refresh` 改为 `update_idletasks` 后按 `rooty` 计算面板底边（`avail = max(vy+vh-rooty-40, 240)`），`max_h = avail`；滚动条 `width=12`；窗口高度 `h+60` 且保留当前 x/y（不再强制 +80+80）。为什么：v4.1.0 `max_h=vh-120` 忽略面板 top 落在工作区下沿，末行溢出不可达。验证：U4 效果级断言——滚动到底末行 `winfo_rooty` 落在可视区 / 滚动条存在。

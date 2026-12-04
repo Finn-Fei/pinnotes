@@ -964,12 +964,16 @@ class Note:
         tk.Frame(inner, bg=c["border"], height=1).pack(fill="x", side="top")
 
         # 左区：图钉（可单击切置顶，亦可按住拖动窗口）
-        self.pin_btn = tk.Label(bar, bg=c["bar"], cursor="fleur",
+        # 指针修正：操作按钮应显示手型 hand2，而非移动四箭头 fleur——
+        # 四箭头是"拖动把手"的暗示，会让用户误以为它只能拖不能点（切置顶）。
+        # 拖动能力改由 tooltip 告知，不牺牲可发现性。
+        self.pin_btn = tk.Label(bar, bg=c["bar"], cursor="hand2",
                                 font=("Segoe UI", 9), padx=2)
         self.pin_btn.bind("<ButtonPress-1>", self._press)
         self.pin_btn.bind("<B1-Motion>", self._drag_move)
         self.pin_btn.bind("<ButtonRelease-1>", self._release_pin)
         self._hover(self.pin_btn, c["bar"], c["hover"])
+        self._tip(self.pin_btn, "单击切换置顶；按住可拖动窗口")
         self._refresh_pin()
 
         # 左区：列表
