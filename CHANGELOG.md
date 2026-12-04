@@ -11,7 +11,7 @@
 
 | 版本 | 日期 | 核心变化 | 产物 | 状态 |
 |---|---|---|---|---|
-| **v4.1.1** | 2026-12-04 | 第三轮审查修复：U1-U7/U13/U16 共9项缺陷（占位/对比度/列表/裁切/降级链） | 源码 | ✅ **当前正式版** |
+| **v4.1.1** | 2026-12-04 | 第三轮审查修复：U1-U7/U13/U16 共9项缺陷（占位/对比度/列表/裁切/降级链） | 📦 `dist_v411` | ✅ **当前正式版** |
 | **v4.1.0** | 2026-11-22 | 审查缺陷全量修复（数据安全/可达性/无障碍/分发） | 📦 `dist_v410` | 被 v4.1.1 取代 |
 | v4.0.1 | 2026-11-22 | 版本号单一来源 + 文档对齐 + Gitee 镜像 | 源码 | 被 v4.1.0 取代 |
 | v4.0.0 | 2026-11-01 | 修复下拉菜单点击无效 | 📦 `dist_v40` | 已发布 GitCode Release |
@@ -37,7 +37,7 @@
 
 ## 版本历史
 
-### v4.1.1 · 2026-12-04 · 源码 ✅ 当前正式版
+### v4.1.1 · 2026-12-04 · 📦 `dist_v411` ✅ 当前正式版
 
 **来源**：第三轮（v3）多角色审查修复（`sticky_notes_review/reports_v3/`，5 份子报告 + 综合报告）。本轮全部为缺陷修复（不新增功能），按 SemVer PATCH 递增。效果级断言 `sticky_notes_review/verify_v3_fixes.json` 28 项全过；v4.1.0 既有回归 `regression_v410.json` 21 项复验全过（确认 `_sanitize` 改 tuple 返回未破坏既有断言）。
 
@@ -50,6 +50,7 @@
 - **U16 .tmp 恢复**：启动孤儿 `.tmp` 不再无条件 `os.remove`，校验为合法 JSON list 则转 `.recovered` 供合并（再由 U2 逻辑接管），失败才备份 `.corrupt-<ts>` 后删。为什么：崩溃窗口内 `.tmp` 已 fsync 可能比主档更新，直接删会销毁已保存内容。验证：U16 断言——崩溃 `.tmp` 内容被合并 / `.tmp` 已清理。
 
 **UI 可达性**
+- **冒烟门禁回归修复（U5 收尾）**：打包 exe 跑 `PINNOTES_FONT_SELFTEST=1` 时 color/family/size 三项"面板未出现"FAIL。根因：修 U5 上调 `WIDE_BAR_MIN` 480→520 后，默认窗宽 `DEFAULT_W=480 < 520` 使新便签掉进紧凑模式，三键被收进"···"溢出菜单，自检无法直接点击。经用户拍板将 `DEFAULT_W` 同步 480→520（只改新建默认值，已有用户窗口尺寸不受影响），默认窗口回到宽模式、三键直接显示。验证：exe 冒烟门禁退出码 0、`SELFTEST_SUMMARY {"fails":[],"pass":true}` 三项全 PASS；效果级断言 28 项 + 既有回归 21 项复验全过。体积 11.03 MB（与 v4.1.0 持平）。
 - **U3 占位叠印**：`set_color` 在 `_refresh_fmt_buttons()` 后调用 `_update_placeholder()`。为什么：重建 UI 后 `_ph` 默认 place，非空正文被占位文字叠印。验证：U3 断言——`set_color` 调用链含 `_update_placeholder` / 有正文时不显示占位。
 - **U4 列表末行超屏**：`NoteListPanel.refresh` 改为 `update_idletasks` 后按 `rooty` 计算面板底边（`avail = max(vy+vh-rooty-40, 240)`），`max_h = avail`；滚动条 `width=12`；窗口高度 `h+60` 且保留当前 x/y（不再强制 +80+80）。为什么：v4.1.0 `max_h=vh-120` 忽略面板 top 落在工作区下沿，末行溢出不可达。验证：U4 效果级断言——滚动到底末行 `winfo_rooty` 落在可视区 / 滚动条存在。
 - **U5 长标题致🎨被裁**：反转 wide 模式右侧 pack 顺序（功能键 color/family/font 优先 pack 安全侧，装饰性 fmt 键后 pack）+ `WIDE_BAR_MIN` 480→520 + `_menu_btn` 加 `min_width` 保底。为什么：wide 模式右侧按钮实测需求≈497px>可用≈474px，最后 pack 的 color_menu 被挤到 `width=1` 无法点击。验证：像素诊断（560 wide 下 color=58/family=64/font=58 完整；480 正确降级 compact 功能键收进「···」仍可用）+ U5 五断言。

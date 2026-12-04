@@ -129,12 +129,12 @@ COLORS = {
 FONT_SIZES = [9, 10, 11, 12, 14, 16, 18, 20]
 CANDIDATE_FONTS = ["微软雅黑", "等线", "宋体", "黑体", "楷体", "仿宋",
                    "新宋体", "幼圆", "Segoe UI", "Consolas", "Arial"]
+DEFAULT_W, DEFAULT_H = 520, 455   # 05-U5 冒烟：默认宽需≥WIDE_BAR_MIN(520)，否则新便签掉进紧凑模式，🎨/字体/字号被收进"···"；上调自480
 NOTE_MIN_W, NOTE_MIN_H = 300, 220
-DEFAULT_W, DEFAULT_H = 480, 455
 # 无障碍：白字在 #4a90d9 上对比度仅 3.34:1（AA 需 4.5:1），改用更深蓝 5.17:1
 ACTIVE_BG = "#2f6fb5"
 ACTIVE_FG = "#ffffff"
-WIDE_BAR_MIN = 520   # 宽版标题栏含长标题(12字≈101px)+全按钮实测需求≈495+边距；v3 修复上调自480，否则🎨/字体被裁到width=1
+WIDE_BAR_MIN = 520   # 宽版标题栏含长标题(12字≈101px)+全按钮实测需求≈495+边距；v3 修复上调自480，否则🎨/字体被裁到width=1；须与 DEFAULT_W 一致
 
 # 局部格式 tag：bit = (bold, italic, underline)，7 种非空组合
 FMT_KEYS = [(b, i, u) for b in (0, 1) for i in (0, 1) for u in (0, 1) if (b or i or u)]
