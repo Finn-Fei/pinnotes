@@ -237,6 +237,7 @@ class App:
         self._merged_from_recovered = False   # 02-D2：.recovered 晋级标记，_load 尾段据此复位
         self._raw_records = []        # 原始存档记录，供降级时合并保留
         self.tray = None
+        self._tray_thread = None     # 04-B1：托盘线程，_start_tray 里赋值；未启动时保持 None
         self.fonts = available_fonts()
         # 02-D14 + 02-D16 修复：孤儿 .tmp 不再无条件删除。
         # 崩溃窗口（fsync 完成、replace 之前被杀）内 .tmp 已是完整且可能比主档更新的数据，
@@ -637,6 +638,15 @@ class App:
             log("mainloop 已返回（非正常情况）")
         except Exception as e:
             log("mainloop 异常: %r" % (e,))
+        finally:
+            # 04-B1：mainloop 无论正常返回还是抛异常，都要删掉托盘图标。
+            # 托盘跑在守护线程里，pystray 的 NIM_DELETE 只在其 _mainloop 的
+            # finally 块执行；若这里不显式 _stop_tray，守护线程被随进程掐死，
+            # 旧图标残留成"幽灵"，用户下次启动看到两个钉子便签图标。
+            try:
+                self._stop_tray()
+            except Exception as _e:
+                log("run() 收尾清理托盘失败: %r" % (_e,))
 
     # ---------- 系统托盘 ----------
     @staticmethod
@@ -735,6 +745,7 @@ class App:
         except Exception as e:
             log("托盘启动失败: %r" % (e,))
             self.tray = None
+            self._tray_thread = None
 
     def _stop_tray(self):
         try:
