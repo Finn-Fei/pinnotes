@@ -44,12 +44,14 @@
 
 #### 改了什么（1 项新功能）
 
-- **更新记录入口（标题栏三连双击）**：连续三次双击便签标题栏弹出更新记录窗口，渲染随包 CHANGELOG.md（同主题、可滚动、只读可复制、单实例）。为什么：CHANGELOG 一直是"改了什么/为什么/怎么验证"的留痕单一来源，但只在源码仓库可见，用户在运行中的软件里看不到版本之间的变化。实现：`Note._build_ui` 给标题栏绑定 `<Double-Button-1>`→`App._on_title_double_click`（1.5s 内累积 3 次触发，超时重置；双击无位移不触发拖动）；`ChangelogWindow` 用单个 `tk.Text` + tag 渲染 markdown（比逐行 Label 快 3 倍，683 行 0.65s）。spec 把 CHANGELOG.md 打进 datas，运行时 `resource_path()` 经 `_MEIPASS` 定位。验证：效果级断言 `verify_changelog_entry.py` 11 项全过（三双击触发/单双击不触发/超时重置/拖动不误触/内容读取/含版本/只读/单实例/关闭复位）；exe 自检追加 changelog 项，实测 `_MEIPASS` 定位成功、弹出 21731 字符、只读。tooltip 已提示「双击三次标题栏查看更新记录」。
+- **更新记录入口（标题栏三连双击）**：连续三次双击便签标题栏弹出更新记录窗口，渲染随包 CHANGELOG.md（同主题、可滚动、只读可复制、单实例）。为什么：CHANGELOG 一直是"改了什么/为什么/怎么验证"的留痕单一来源，但只在源码仓库可见，用户在运行中的软件里看不到版本之间的变化。实现：`Note._build_ui` 给标题栏绑定 `<Double-Button-1>`→`App._on_title_double_click`（1.5s 内累积 3 次触发，超时重置；双击无位移不触发拖动）；spec 把 CHANGELOG.md 打进 datas，运行时 `resource_path()` 经 `_MEIPASS` 定位。tooltip 已提示「双击三次标题栏查看更新记录」。
+- **更新记录 UI 改版：文本墙 → 卡片式可折叠布局**。为什么：初版把整篇 markdown 平铺到单个 `tk.Text`，运行中打开是一堵密密麻麻的文字墙、可读性差（用户反馈"太草率、有点审美要求"）。改版：`ChangelogWindow` 重写为 Canvas 滚动画布 + 每版本一张可折叠卡片——折叠态只显示「版本号蓝 chip · 当前标 · 一句话摘要 · 日期 · ▸」，点击展开才看该版本详情；默认全部折叠、仅当前正式版展开；暖色阅读主题（呼应便签默认黄）替代原写死深色；小节用 `▌改了什么`/`⚠ 负面记录` 彩色竖条分级，bullet 改「圆点 + 加粗小标题 + 详情正文上下堆叠占满宽度」。验证：源码自检卡片=22、含版本、当前版展开、pass:true；专项断言 `verify_changelog_entry.py` 增至 13 项全过（新增 cards_rendered/current_card_expanded）；既有回归 28+21 项 FAILS: NONE；离屏截图确认卡片层次清晰、无文字重叠/挤压；exe 冒烟门禁 pass:true。
 
 #### ⚠️ 负面记录（无效尝试，防重蹈）
 
 - **自检合成双击事件失败**：exe 自检初版用 `widget.event_generate("<Double-Button-1>")` 合成三连双击，实测 Tcl 抛 `TclError('Double, Triple, or Quadruple modifier not allowed')`——Tcl/Tk 不允许合成带 Double 修饰符的事件。改为自检直接调用 `App._on_title_double_click()` 处理器三次（等同真实三连双击的回调路径），绕开事件合成限制。教训：tkinter 合成事件有 Tcl 层修饰符白名单，Double/Triple/Quadruple 不在其中，只能直接调处理器或用 pyautogui 类系统级鼠标（后者在自检里会抢焦点，不适合）。
-- **`tk.Text` 替代逐行 Label**：首版 `ChangelogWindow` 逐行生成 tk.Label（683 行 1.84s，几百个控件），偏慢。改为单个 `tk.Text` 控件 + tag 渲染分级（0.65s，快 3 倍），原生滚动、只读可复制。教训：大量同质文本行用 `tk.Text` 单控件 + tag，比逐行 Label 快一个数量级。
+- **卡片式改版 bullet 挤压缺陷（已修复）**：UI 改版首版把 bullet 的「加粗小标题」与「详情正文」用 `side="left"` 并排 pack 到同一 Frame，离屏截图实测详情文本被挤成右侧窄列（每行仅数字），左侧标题独占一列、最左还留孤立圆点——把"文本墙"变成了另一种"密密麻麻"。离屏截图发现后改为圆点 `side="left"+anchor="nw"`、右侧容器内标题/详情上下堆叠占满剩余宽度。教训：**纯离屏逻辑断言测不出视觉挤压，必须真的抓图看渲染**；`side="left"` 并排放两段不等长文字极易互相挤压，长文本场景应上下堆叠。
+- **`tk.Text` 替代逐行 Label（已被卡片版进一步取代）**：首版 `ChangelogWindow` 逐行生成 tk.Label（683 行 1.84s，几百个控件），偏慢。改为单个 `tk.Text` 控件 + tag 渲染分级（0.65s，快 3 倍）。后为解决可读性（文本墙）又演进为 Canvas + 卡片式布局（见上方"更新记录 UI 改版"条）。教训：大量同质文本行用 `tk.Text` 单控件 + tag，比逐行 Label 快一个数量级；但"快"不等于"可读"，纯文本墙最终仍要为信息架构让位。
 
 ---
 

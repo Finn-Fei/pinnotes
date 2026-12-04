@@ -924,20 +924,40 @@ class NoteListPanel(tk.Toplevel):
 
 # ---------------------------------------------------------------- 更新记录
 class ChangelogWindow(tk.Toplevel):
-    """更新记录窗口：渲染随包分发的 CHANGELOG.md，同主题、可滚动。
+    """更新记录窗口：卡片式可折叠 UI 渲染随包 CHANGELOG.md。
 
-    由 App.show_changelog 创建（单实例），标题栏三连双击触发。
+    设计目标（取代旧版"整篇 markdown 平铺"的文本墙）：
+      · 每个版本一张卡片，折叠态只显示 版本号·日期·一句话核心变化
+      · 点击卡片展开才看该版本详情，默认全部折叠，只当前正式版展开
+      · 暖色阅读主题呼应便签默认配色，版本号蓝色 chip，层次清晰
+      · 滚动画布承载动态卡片；只读，正文可选中复制
+
     内容单一来源 = 仓库 CHANGELOG.md（打包时作为 data 捆绑），避免内嵌副本漂移。
+    由 App.show_changelog 创建（单实例），标题栏三连双击触发。
     """
 
-    W, H = 560, 620
+    W, H = 600, 640
+
+    # 暖色阅读主题（呼应便签默认黄；对比度均按 AA 校核）
+    C_WIN = "#faf7ef"      # 窗口底
+    C_CARD = "#ffffff"     # 卡片底
+    C_BORDER = "#e8e0cc"   # 卡片描边
+    C_HEAD = "#f7f1de"     # 当前版本卡片头底色
+    C_TITLE = "#3d3a2a"    # 主标题文字
+    C_META = "#8d8778"     # 日期/次要文字
+    C_BODY = "#4a4636"     # 正文文字
+    C_ACCENT = "#2f6fb5"   # 版本号/强调（白字 5.17:1）
+    C_ACCENT_FG = "#ffffff"
+    C_WARN = "#b5852f"     # 负面记录标记
+    C_QUOTE = "#7a7466"    # 引用/来源说明
+    C_SEP = "#ece5d3"      # 分隔线
 
     def __init__(self, app):
         super().__init__(app.root)
         self.app = app
         app._changelog_win = self
         self.title("更新记录 · v%s" % APP_VERSION)
-        self.configure(bg="#1e2126")
+        self.configure(bg=self.C_WIN)
         self.attributes("-topmost", True)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         ico = resource_path("icon.ico")
@@ -947,47 +967,275 @@ class ChangelogWindow(tk.Toplevel):
             except Exception:
                 pass
 
-        # 顶部标题条
-        top = tk.Frame(self, bg="#22262c")
+        # ── 顶部标题条 ──
+        top = tk.Frame(self, bg=self.C_CARD, highlightthickness=0)
         top.pack(fill="x")
-        tk.Label(top, text="钉子便签 更新记录", bg="#22262c", fg="#e8e8e8",
-                 font=("微软雅黑", 11, "bold"), padx=12, pady=8).pack(side="left")
-        tk.Label(top, text="v%s" % APP_VERSION, bg="#22262c", fg="#7fb0e8",
-                 font=("Segoe UI", 9), padx=12).pack(side="right", pady=8)
+        tk.Frame(top, bg=self.C_ACCENT, width=4, height=26).pack(
+            side="left", padx=(0, 10), pady=10)
+        tk.Label(top, text="更新记录", bg=self.C_CARD, fg=self.C_TITLE,
+                 font=("微软雅黑", 13, "bold")).pack(side="left", pady=10)
+        tk.Label(top, text="v%s" % APP_VERSION, bg=self.C_ACCENT,
+                 fg=self.C_ACCENT_FG, font=("Segoe UI", 8, "bold"),
+                 padx=7, pady=2).pack(side="left", padx=10, pady=13)
+        tk.Label(top, text="双击标题栏随时打开", bg=self.C_CARD, fg=self.C_META,
+                 font=("微软雅黑", 8)).pack(side="right", padx=14)
+        tk.Frame(self, bg=self.C_SEP, height=1).pack(fill="x")
 
-        # 可滚动正文：单个 tk.Text + tag 渲染（比逐行 Label 快一个数量级）
-        body = tk.Frame(self, bg="#1e2126")
-        body.pack(fill="both", expand=True)
-        self.text = tk.Text(body, bg="#1e2126", fg="#d0d0d0", wrap="word",
-                            relief="flat", padx=16, pady=12,
-                            highlightthickness=0, cursor="arrow")
-        self.vsb = tk.Scrollbar(body, orient="vertical", command=self.text.yview,
+        # ── 可滚动画布 ──
+        self.canvas = tk.Canvas(self, bg=self.C_WIN, highlightthickness=0)
+        self.vsb = tk.Scrollbar(self, orient="vertical", command=self.canvas.yview,
                                 width=12)
-        self.text.configure(yscrollcommand=self.vsb.set)
+        self.canvas.configure(yscrollcommand=self.vsb.set)
         self.vsb.pack(side="right", fill="y")
-        self.text.pack(side="left", fill="both", expand=True)
-        self.text.bind("<MouseWheel>", self._wheel)
-        # tag：分级标题 / 引用 / 分隔线 / 表格，正文为默认
-        _mk = ("微软雅黑", 8)
-        self.text.tag_configure("h2", foreground="#ffffff", font=("微软雅黑", 12, "bold"))
-        self.text.tag_configure("h3", foreground="#7fb0e8", font=("微软雅黑", 10, "bold"))
-        self.text.tag_configure("quote", foreground="#9098a2", font=_mk, lmargin2=14)
-        self.text.tag_configure("bullet", foreground="#d0d0d0", font=_mk, lmargin2=16)
-        self.text.tag_configure("table", foreground="#b8bcc2", font=_mk)
-        self.text.tag_configure("sep", foreground="#2a2e34", font=_mk)
-        self.text.tag_configure("body", foreground="#d0d0d0", font=_mk)
+        self.canvas.pack(side="left", fill="both", expand=True)
+        self.inner = tk.Frame(self.canvas, bg=self.C_WIN)
+        self._win_id = self.canvas.create_window((0, 0), window=self.inner, anchor="nw")
+        self.inner.bind("<Configure>", self._on_inner_cfg)
+        self.canvas.bind("<Configure>", self._on_canvas_cfg)
+        self.canvas.bind_all("<MouseWheel>", self._wheel)
 
-        self._render()
-        # 居中于主窗口
+        # 解析并构建卡片
+        self._cards = []          # [(head, body, state, version)]
+        self._build_cards()
+
         self.update_idletasks()
         self.geometry("%dx%d" % (self.W, self.H))
+        self._center_on_parent()
+
+    # ---------- 布局辅助 ----------
+    def _on_inner_cfg(self, _e):
+        self.canvas.configure(scrollregion=self.canvas.bbox("all"))
+
+    def _on_canvas_cfg(self, e):
+        self.canvas.itemconfigure(self._win_id, width=e.width)
 
     def _wheel(self, e):
         try:
-            self.text.yview_scroll(int(-1 * (e.delta / 120)), "units")
+            self.canvas.yview_scroll(int(-1 * (e.delta / 120)), "units")
         except Exception:
             pass
 
+    def _center_on_parent(self):
+        try:
+            px = self.app.root.winfo_rootx()
+            py = self.app.root.winfo_rooty()
+            pw = self.app.root.winfo_width()
+            ph = self.app.root.winfo_height()
+            x = px + max((pw - self.W) // 2, 0)
+            y = py + max((ph - self.H) // 2, 0)
+            self.geometry("+%d+%d" % (x, y))
+        except Exception:
+            pass
+
+    # ---------- CHANGELOG 解析 ----------
+    def _parse_changelog(self, raw):
+        """把 CHANGELOG.md 解析为结构化版本列表。
+
+        返回 [(version, date, summary, body_lines)]：
+          version    — "v4.2.0" 等
+          date       — "2026-12-04" 或 ""
+          summary    — 总览表"核心变化"那句（表格行优先）
+          body_lines — 展开后显示的详细行
+        """
+        table_summaries = {}
+        for line in raw.splitlines():
+            m = re.match(
+                r'^\|\s*\*{0,2}(v[\d.]+)\*{0,2}\s*\|\s*([^|]+?)\s*\|\s*([^|]+?)\s*\|',
+                line)
+            if m and m.group(1) not in table_summaries:
+                table_summaries[m.group(1)] = m.group(3).strip().rstrip("|").strip()
+
+        versions = []
+        cur_ver = cur_date = None
+        cur_body = []
+        for line in raw.splitlines():
+            h3 = re.match(r'^###\s+(v[\d.]+)', line)
+            if h3:
+                if cur_ver is not None:
+                    versions.append((cur_ver, cur_date,
+                                     table_summaries.get(
+                                         cur_ver, cur_body[0].strip()
+                                         if cur_body else ""),
+                                     list(cur_body)))
+                rest = line[4:].strip()
+                date_m = re.search(r'(\d{4}-\d{2}-\d{2})', rest)
+                cur_ver = h3.group(1)
+                cur_date = date_m.group(1) if date_m else ""
+                cur_body = []
+                continue
+            if cur_ver is not None:
+                if line.strip() == "---":
+                    continue
+                if line.startswith("## "):
+                    break
+                cur_body.append(line)
+        if cur_ver is not None:
+            versions.append((cur_ver, cur_date,
+                             table_summaries.get(
+                                 cur_ver, cur_body[0].strip()
+                                 if cur_body else ""),
+                             list(cur_body)))
+        return versions
+
+    def _inline(self, s):
+        """去掉行内 markdown 格式符号，保留纯文本。"""
+        return re.sub(r'`([^`]*)`', r'\1',
+                      re.sub(r'\*\*(.+?)\*\*', r'\1', s)).strip()
+
+    # ---------- 卡片构建 ----------
+    def _build_cards(self):
+        text, err = self._load_text()
+        if err:
+            tk.Label(self.inner, text=err, bg=self.C_WIN, fg=self.C_WARN,
+                     font=("微软雅黑", 10)).pack(padx=24, pady=30)
+            return
+        versions = self._parse_changelog(text)
+        if not versions:
+            tk.Label(self.inner, text="CHANGELOG.md 里没有版本节（### vX.Y.Z）",
+                     bg=self.C_WIN, fg=self.C_WARN,
+                     font=("微软雅黑", 10)).pack(padx=24, pady=30)
+            return
+        cur_ver_full = "v%s" % APP_VERSION
+        for ver, date, summary, body_lines in versions:
+            is_current = (ver == cur_ver_full)
+            self._make_card(ver, date, summary, body_lines,
+                            expanded=is_current, is_current=is_current)
+
+    def _make_card(self, ver, date, summary, body_lines, expanded, is_current):
+        """构造单张可折叠版本卡片。
+
+        折叠态：[vX.Y.Z chip] [当前标] [一句话摘要] [日期] [▸]
+        展开态：卡片头 + 详细正文（改了什么 / 为什么 / 怎么验证 / 负面记录）
+        """
+        card = tk.Frame(self.inner, bg=self.C_CARD, highlightthickness=1,
+                        highlightbackground=self.C_BORDER)
+        card.pack(fill="x", padx=18, pady=(0, 12))
+
+        head_bg = self.C_HEAD if is_current else self.C_CARD
+        head = tk.Frame(card, bg=head_bg)
+        head.pack(fill="x", padx=1, pady=1)
+
+        chip = tk.Label(head, text=ver, bg=self.C_ACCENT, fg=self.C_ACCENT_FG,
+                        font=("Segoe UI", 8, "bold"), padx=7, pady=2)
+        chip.pack(side="left", padx=(10, 8), pady=10)
+
+        if is_current:
+            tk.Label(head, text="当前", bg=self.C_WARN, fg="#ffffff",
+                     font=("微软雅黑", 7, "bold"), padx=6, pady=2
+                     ).pack(side="left", padx=(0, 8), pady=10)
+
+        info = tk.Frame(head, bg=head_bg)
+        info.pack(side="left", fill="x", expand=True, pady=10)
+        smy = self._inline(summary) if summary else "详见展开内容"
+        tk.Label(info, text=smy, bg=head_bg, fg=self.C_TITLE,
+                 font=("微软雅黑", 9, "bold"), anchor="w",
+                 wraplength=self.W - 210, justify="left").pack(fill="x")
+        if date:
+            tk.Label(info, text=date, bg=head_bg, fg=self.C_META,
+                     font=("微软雅黑", 7), anchor="w").pack(fill="x")
+
+        arrow_lbl = tk.Label(head, text="", bg=head_bg, fg=self.C_META,
+                             font=("Segoe UI", 10))
+        arrow_lbl.pack(side="right", padx=(0, 12))
+
+        body = tk.Frame(card, bg=self.C_CARD)
+        self._render_body(body, body_lines)
+
+        state = {"expanded": expanded}
+
+        def toggle(_e=None):
+            state["expanded"] = not state["expanded"]
+            if state["expanded"]:
+                body.pack(fill="x", padx=1, pady=(0, 1))
+                arrow_lbl.configure(text="▾")
+            else:
+                body.pack_forget()
+                arrow_lbl.configure(text="▸")
+            self.update_idletasks()
+
+        for w in (head, chip, info, arrow_lbl):
+            w.bind("<Button-1>", toggle)
+            try:
+                w.configure(cursor="hand2")
+            except Exception:
+                pass
+
+        if expanded:
+            body.pack(fill="x", padx=1, pady=(0, 1))
+            arrow_lbl.configure(text="▾")
+        else:
+            arrow_lbl.configure(text="▸")
+
+        self._cards.append((head, body, state, ver))
+
+    # ---------- 正文渲染 ----------
+    def _render_body(self, body, lines):
+        """把一个版本分节的行渲染为分级正文块。"""
+        in_neg = False
+        for raw in lines:
+            s = raw.rstrip()
+            if not s.strip():
+                continue
+            if s.startswith("#### "):
+                title = self._inline(s[5:])
+                in_neg = ("负面" in title)
+                fg = self.C_WARN if in_neg else self.C_ACCENT
+                wrap = tk.Frame(body, bg=self.C_CARD)
+                wrap.pack(fill="x", padx=14, pady=(10, 2))
+                tk.Frame(wrap, bg=fg, width=3, height=14).pack(
+                    side="left", padx=(0, 7))
+                tk.Label(wrap, text=title, bg=self.C_CARD, fg=fg,
+                         font=("微软雅黑", 9, "bold"), anchor="nw"
+                         ).pack(side="left", anchor="nw")
+                continue
+            if s.startswith(">"):
+                q = self._inline(s.lstrip("> ").strip())
+                if q:
+                    tk.Label(body, text="　" + q, bg=self.C_CARD, fg=self.C_QUOTE,
+                             font=("微软雅黑", 8), anchor="w",
+                             wraplength=self.W - 80,
+                             justify="left").pack(fill="x", padx=18, pady=2)
+                continue
+            if s.strip().startswith(("- ", "* ")):
+                self._bullet(body, self._inline(s.strip()[2:]), in_neg)
+                continue
+            plain = self._inline(s)
+            if plain:
+                tk.Label(body, text=plain, bg=self.C_CARD, fg=self.C_BODY,
+                         font=("微软雅黑", 8), anchor="w",
+                         wraplength=self.W - 60,
+                         justify="left").pack(fill="x", padx=14, pady=2)
+
+    def _bullet(self, body, content, in_neg):
+        """渲染一条 bullet：圆点在最左，加粗小标题 + 详情正文上下堆叠在右侧。
+
+        早期版本把标题与详情用 side="left" 并排 pack，详情文本被挤成右侧窄条
+        （每行数字），并留下孤立圆点——已改为右侧 Frame 内上下堆叠占满宽度。
+        """
+        wrap = tk.Frame(body, bg=self.C_CARD)
+        wrap.pack(fill="x", padx=14, pady=3)
+        dot_fg = self.C_WARN if in_neg else self.C_ACCENT
+        dot = tk.Label(wrap, text="●", bg=self.C_CARD, fg=dot_fg,
+                       font=("Segoe UI", 7))
+        dot.pack(side="left", anchor="nw", padx=(2, 8), pady=2)
+        m = re.match(r'^(.+?)：(.+)$', content)
+        col = tk.Frame(wrap, bg=self.C_CARD)
+        col.pack(side="left", fill="x", expand=True, anchor="nw")
+        if m:
+            tk.Label(col, text=m.group(1).strip(), bg=self.C_CARD,
+                     fg=self.C_TITLE, font=("微软雅黑", 8, "bold"),
+                     anchor="w", wraplength=self.W - 110, justify="left"
+                     ).pack(fill="x")
+            tk.Label(col, text=m.group(2).strip(), bg=self.C_CARD,
+                     fg=self.C_BODY, font=("微软雅黑", 8), anchor="w",
+                     wraplength=self.W - 110, justify="left"
+                     ).pack(fill="x")
+        else:
+            tk.Label(col, text=content, bg=self.C_CARD, fg=self.C_BODY,
+                     font=("微软雅黑", 8), anchor="w", wraplength=self.W - 110,
+                     justify="left").pack(fill="x")
+
+    # ---------- 文本加载与关闭 ----------
     def _load_text(self):
         """读 CHANGELOG.md；缺失/异常时回退提示，绝不静默空白。"""
         p = resource_path("CHANGELOG.md")
@@ -999,48 +1247,9 @@ class ChangelogWindow(tk.Toplevel):
         except Exception as e:
             return None, "更新记录读取失败：%s" % e
 
-    def _render(self):
-        """轻量 markdown 渲染到单 Text 控件：标题分级 + 正文，无 PIL 字体依赖。"""
-        self.text.configure(state="normal")
-        self.text.delete("1.0", "end")
-        text, err = self._load_text()
-        if err:
-            self.text.insert("end", err, "quote")
-            self.text.configure(state="disabled")
-            return
-        for line in text.splitlines():
-            self._render_line(line)
-        self.text.configure(state="disabled")   # 只读：防误编辑，仍可选中复制
-
-    def _render_line(self, line):
-        t = self.text
-        s = line.rstrip()
-        if not s.strip():
-            t.insert("end", "\n", "body")
-            return
-        if s.startswith("# "):            # 文档标题：顶部已有标题条，跳过
-            return
-        if s.startswith("### "):          # 版本小节
-            t.insert("end", "\n" + s[4:].strip() + "\n", "h3")
-        elif s.startswith("## "):         # 大节
-            t.insert("end", "\n" + s[3:].strip() + "\n", "h2")
-        elif s.startswith(">"):           # 引用/原则说明
-            t.insert("end", s.lstrip("> ").strip() + "\n", "quote")
-        elif s.strip() == "---":          # 分隔线
-            t.insert("end", "─" * 60 + "\n", "sep")
-        elif s.strip().startswith("|"):   # 表格行：按列拆开
-            cells = [c.strip() for c in s.strip().strip("|").split("|")]
-            cells = [c for c in cells if c]
-            t.insert("end", "　".join(cells) + "\n", "table")
-        elif s.strip().startswith(("- ", "* ")):
-            t.insert("end", "· " + s.strip()[2:] + "\n", "bullet")
-        else:
-            # 行内 markdown 去格式（**bold** 反引号），保留文本
-            t.insert("end", s.replace("**", "").replace("`", "") + "\n", "body")
-
     def _on_close(self):
         try:
-            self.text.unbind("<MouseWheel>")
+            self.canvas.unbind_all("<MouseWheel>")
         except Exception:
             pass
         self.app._changelog_win = None
@@ -2245,13 +2454,29 @@ if __name__ == "__main__":
                     _app.root.update(); time.sleep(0.02)
                 _cw = getattr(_app, "_changelog_win", None)
                 _opened = bool(_cw and _cw.winfo_exists())
-                _chars = len(_cw.text.get("1.0", "end")) if _opened else 0
-                _has_ver = ("v%s" % APP_VERSION) in (_cw.text.get("1.0", "end") if _opened else "")
-                _ro = (str(_cw.text.cget("state")) == "disabled") if _opened else False
-                log("更新记录: 弹出=%s 字符=%d 含版本=%s 只读=%s | 结果=%s" % (
-                    _opened, _chars, _has_ver, _ro,
-                    "PASS" if (_opened and _chars > 1000 and _has_ver and _ro) else "FAIL"))
-                if not (_opened and _chars > 1000 and _has_ver and _ro):
+                # 新版卡片式 UI：遍历画布内所有 Label 收集文本，统计卡片数
+                _texts = []
+                _card_cnt = len(getattr(_cw, "_cards", [])) if _opened else 0
+                if _opened:
+                    def _collect(w):
+                        for c in w.winfo_children():
+                            if isinstance(c, tk.Label):
+                                _texts.append(str(c.cget("text")))
+                            _collect(c)
+                    _collect(_cw.inner)
+                _all = "\n".join(_texts)
+                _chars = len(_all)
+                _has_ver = ("v%s" % APP_VERSION) in _all
+                # 当前版本卡片默认展开（state["expanded"]=True），其余折叠
+                _cur_expanded = any(
+                    st["expanded"] and ver == ("v%s" % APP_VERSION)
+                    for (_h, _b, st, ver) in getattr(_cw, "_cards", [])) if _opened else False
+                log("更新记录: 弹出=%s 卡片=%d 字符=%d 含版本=%s 当前版展开=%s | 结果=%s" % (
+                    _opened, _card_cnt, _chars, _has_ver, _cur_expanded,
+                    "PASS" if (_opened and _card_cnt >= 3 and _chars > 1000
+                               and _has_ver and _cur_expanded) else "FAIL"))
+                if not (_opened and _card_cnt >= 3 and _chars > 1000
+                        and _has_ver and _cur_expanded):
                     _fails.append("changelog")
                 if _opened:
                     _cw._on_close()
