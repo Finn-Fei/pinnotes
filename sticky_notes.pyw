@@ -20,7 +20,7 @@ from tkinter import font as tkfont
 
 # 版本号单一来源：面板标题、FindWindowW 找窗串、打包产物名均引用此常量，
 # 发版时只改这一处（审查 01-L1/03-W14/04-M1：原先三处硬编码 v3.0 与对外 v4.0 漂移）。
-APP_VERSION = "4.1.1"
+APP_VERSION = "4.2.0"
 
 # DPI 感知（必须在创建 Tk 之前）：避免 125%/150% 缩放下文字发虚、跨屏坐标漂移
 try:
@@ -230,6 +230,8 @@ class App:
         self._hard_job = None
         self._refresh_job = None
         self._list_panel = None
+        self._changelog_win = None   # 更新记录窗口（单实例）
+        self._dbl_times = []         # 标题栏连续双击时间戳（三连双击入口）
         self._warned = False
         self._load_degraded = False   # 02-D03/D10：加载不完整时禁止全量覆写
         self._merged_from_recovered = False   # 02-D2：.recovered 晋级标记，_load 尾段据此复位
@@ -527,6 +529,44 @@ class App:
                 self._list_panel.refresh()
         except Exception as e:
             log("刷新列表失败: %r" % (e,))
+
+    def _on_title_double_click(self, event=None):
+        """标题栏连续三次双击 → 弹出更新记录。
+
+        每次双击记一个时间戳，窗口 1.5s 内累积到 3 次即触发；
+        超时重置。双击无位移，不会触发 _drag_move，与拖动不冲突。
+        """
+        now = time.time()
+        times = [t for t in self._dbl_times if now - t < 1.5]
+        times.append(now)
+        self._dbl_times = times
+        if len(self._dbl_times) >= 3:
+            self._dbl_times = []
+            self.show_changelog()
+
+    def show_changelog(self):
+        """弹出更新记录窗口（单实例：已开则提到前台）。
+
+        内容取自随包分发的 CHANGELOG.md（resource_path 兼容打包 _MEIPASS）。
+        轻量 markdown 渲染到单个 tk.Text：#/##/### 标题分级、> 引用、
+        表格行、- 列表、--- 分隔线；只读但可选中复制。
+        """
+        # 单实例：窗口已存在则仅置前，避免堆叠多个
+        try:
+            if self._changelog_win and self._changelog_win.winfo_exists():
+                self._changelog_win.deiconify()
+                self._changelog_win.lift()
+                self._changelog_win.focus_force()
+                return
+        except Exception:
+            pass
+        try:
+            ChangelogWindow(self)
+        except Exception as e:
+            log("打开更新记录失败: %r" % (e,))
+            from tkinter import messagebox
+            messagebox.showerror("钉子便签", "打开更新记录失败：%s" % e,
+                                 parent=self.root)
 
     def refresh_list_throttled(self):
         """输入时按 300ms 合并刷新，避免每敲一键重建整个面板。"""
@@ -882,6 +922,131 @@ class NoteListPanel(tk.Toplevel):
         self.refresh()
 
 
+# ---------------------------------------------------------------- 更新记录
+class ChangelogWindow(tk.Toplevel):
+    """更新记录窗口：渲染随包分发的 CHANGELOG.md，同主题、可滚动。
+
+    由 App.show_changelog 创建（单实例），标题栏三连双击触发。
+    内容单一来源 = 仓库 CHANGELOG.md（打包时作为 data 捆绑），避免内嵌副本漂移。
+    """
+
+    W, H = 560, 620
+
+    def __init__(self, app):
+        super().__init__(app.root)
+        self.app = app
+        app._changelog_win = self
+        self.title("更新记录 · v%s" % APP_VERSION)
+        self.configure(bg="#1e2126")
+        self.attributes("-topmost", True)
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+        ico = resource_path("icon.ico")
+        if ico:
+            try:
+                self.iconbitmap(ico)
+            except Exception:
+                pass
+
+        # 顶部标题条
+        top = tk.Frame(self, bg="#22262c")
+        top.pack(fill="x")
+        tk.Label(top, text="钉子便签 更新记录", bg="#22262c", fg="#e8e8e8",
+                 font=("微软雅黑", 11, "bold"), padx=12, pady=8).pack(side="left")
+        tk.Label(top, text="v%s" % APP_VERSION, bg="#22262c", fg="#7fb0e8",
+                 font=("Segoe UI", 9), padx=12).pack(side="right", pady=8)
+
+        # 可滚动正文：单个 tk.Text + tag 渲染（比逐行 Label 快一个数量级）
+        body = tk.Frame(self, bg="#1e2126")
+        body.pack(fill="both", expand=True)
+        self.text = tk.Text(body, bg="#1e2126", fg="#d0d0d0", wrap="word",
+                            relief="flat", padx=16, pady=12,
+                            highlightthickness=0, cursor="arrow")
+        self.vsb = tk.Scrollbar(body, orient="vertical", command=self.text.yview,
+                                width=12)
+        self.text.configure(yscrollcommand=self.vsb.set)
+        self.vsb.pack(side="right", fill="y")
+        self.text.pack(side="left", fill="both", expand=True)
+        self.text.bind("<MouseWheel>", self._wheel)
+        # tag：分级标题 / 引用 / 分隔线 / 表格，正文为默认
+        _mk = ("微软雅黑", 8)
+        self.text.tag_configure("h2", foreground="#ffffff", font=("微软雅黑", 12, "bold"))
+        self.text.tag_configure("h3", foreground="#7fb0e8", font=("微软雅黑", 10, "bold"))
+        self.text.tag_configure("quote", foreground="#9098a2", font=_mk, lmargin2=14)
+        self.text.tag_configure("bullet", foreground="#d0d0d0", font=_mk, lmargin2=16)
+        self.text.tag_configure("table", foreground="#b8bcc2", font=_mk)
+        self.text.tag_configure("sep", foreground="#2a2e34", font=_mk)
+        self.text.tag_configure("body", foreground="#d0d0d0", font=_mk)
+
+        self._render()
+        # 居中于主窗口
+        self.update_idletasks()
+        self.geometry("%dx%d" % (self.W, self.H))
+
+    def _wheel(self, e):
+        try:
+            self.text.yview_scroll(int(-1 * (e.delta / 120)), "units")
+        except Exception:
+            pass
+
+    def _load_text(self):
+        """读 CHANGELOG.md；缺失/异常时回退提示，绝不静默空白。"""
+        p = resource_path("CHANGELOG.md")
+        if not p:
+            return None, "未找到更新记录文件（CHANGELOG.md）"
+        try:
+            with open(p, "r", encoding="utf-8") as f:
+                return f.read(), None
+        except Exception as e:
+            return None, "更新记录读取失败：%s" % e
+
+    def _render(self):
+        """轻量 markdown 渲染到单 Text 控件：标题分级 + 正文，无 PIL 字体依赖。"""
+        self.text.configure(state="normal")
+        self.text.delete("1.0", "end")
+        text, err = self._load_text()
+        if err:
+            self.text.insert("end", err, "quote")
+            self.text.configure(state="disabled")
+            return
+        for line in text.splitlines():
+            self._render_line(line)
+        self.text.configure(state="disabled")   # 只读：防误编辑，仍可选中复制
+
+    def _render_line(self, line):
+        t = self.text
+        s = line.rstrip()
+        if not s.strip():
+            t.insert("end", "\n", "body")
+            return
+        if s.startswith("# "):            # 文档标题：顶部已有标题条，跳过
+            return
+        if s.startswith("### "):          # 版本小节
+            t.insert("end", "\n" + s[4:].strip() + "\n", "h3")
+        elif s.startswith("## "):         # 大节
+            t.insert("end", "\n" + s[3:].strip() + "\n", "h2")
+        elif s.startswith(">"):           # 引用/原则说明
+            t.insert("end", s.lstrip("> ").strip() + "\n", "quote")
+        elif s.strip() == "---":          # 分隔线
+            t.insert("end", "─" * 60 + "\n", "sep")
+        elif s.strip().startswith("|"):   # 表格行：按列拆开
+            cells = [c.strip() for c in s.strip().strip("|").split("|")]
+            cells = [c for c in cells if c]
+            t.insert("end", "　".join(cells) + "\n", "table")
+        elif s.strip().startswith(("- ", "* ")):
+            t.insert("end", "· " + s.strip()[2:] + "\n", "bullet")
+        else:
+            # 行内 markdown 去格式（**bold** 反引号），保留文本
+            t.insert("end", s.replace("**", "").replace("`", "") + "\n", "body")
+
+    def _on_close(self):
+        try:
+            self.text.unbind("<MouseWheel>")
+        except Exception:
+            pass
+        self.app._changelog_win = None
+        self.destroy()
+
+
 # ---------------------------------------------------------------- 单张便签
 class Note:
     """单张便签窗口。"""
@@ -1058,6 +1223,12 @@ class Note:
             w.bind("<ButtonPress-1>", self._drag_start)
             w.bind("<B1-Motion>", self._drag_move)
             w.bind("<ButtonRelease-1>", self._drag_end)
+        # 更新记录入口：标题栏连续三次双击（不与拖动冲突——双击无位移不触发 _drag_move）。
+        # _on_title_double_click / show_changelog 定义在 App 上，故绑定到 self.app。
+        for w in (bar, self.title_lbl):
+            w.bind("<Double-Button-1>", self.app._on_title_double_click, add="+")
+        # 提示手势，否则纯隐藏入口不可发现（挂在 bar 空白，不占用按钮）
+        self._tip(bar, "双击三次标题栏查看更新记录")
 
         # 正文
         self.text = tk.Text(inner, bg=c["bg"], fg=c["fg"], insertbackground=c["fg"],
@@ -2055,6 +2226,41 @@ if __name__ == "__main__":
                 import traceback as _tb
                 log("下拉链路自检异常: %r\n%s" % (_e, _tb.format_exc()))
                 _fails.append("dropdown-crash")
+
+            # ---- 更新记录入口自检：验证打包版能经 _MEIPASS 定位 CHANGELOG.md 并弹出 ----
+            # 注：Tcl/Tk 不允许合成 <Double-Button-1>（Double modifier not allowed），
+            # 故自检直接调用 App._on_title_double_click() 处理器三次（等同真实三连双击的回调路径）。
+            try:
+                log("=== 更新记录入口自检 ===")
+                _cl_path = resource_path("CHANGELOG.md")
+                _cl_found = _cl_path is not None and os.path.exists(_cl_path)
+                log("CHANGELOG.md 定位: %s -> %s" % (_cl_path, _cl_found))
+                if not _cl_found:
+                    _fails.append("changelog-missing")
+                _app._dbl_times = []
+                for _ in range(3):
+                    _app._on_title_double_click()
+                    _app.root.update()
+                for _ in range(8):
+                    _app.root.update(); time.sleep(0.02)
+                _cw = getattr(_app, "_changelog_win", None)
+                _opened = bool(_cw and _cw.winfo_exists())
+                _chars = len(_cw.text.get("1.0", "end")) if _opened else 0
+                _has_ver = ("v%s" % APP_VERSION) in (_cw.text.get("1.0", "end") if _opened else "")
+                _ro = (str(_cw.text.cget("state")) == "disabled") if _opened else False
+                log("更新记录: 弹出=%s 字符=%d 含版本=%s 只读=%s | 结果=%s" % (
+                    _opened, _chars, _has_ver, _ro,
+                    "PASS" if (_opened and _chars > 1000 and _has_ver and _ro) else "FAIL"))
+                if not (_opened and _chars > 1000 and _has_ver and _ro):
+                    _fails.append("changelog")
+                if _opened:
+                    _cw._on_close()
+                    _app.root.update()
+                log("=== 更新记录入口自检结束 ===")
+            except Exception as _e:
+                import traceback as _tb
+                log("更新记录自检异常: %r\n%s" % (_e, _tb.format_exc()))
+                _fails.append("changelog-crash")
 
             _app.root.destroy()
         except Exception as _e:

@@ -13,7 +13,7 @@ a = Analysis(
     ['sticky_notes.pyw'],
     pathex=[],
     binaries=[],
-    datas=[('icon.png', '.'), ('icon.ico', '.')],
+    datas=[('icon.png', '.'), ('icon.ico', '.'), ('CHANGELOG.md', '.')],
     hiddenimports=['pystray', 'pystray._win32', 'PIL.Image', 'PIL.ImageDraw',
                    'PIL.PngImagePlugin', 'PIL.IcoImagePlugin'],
     hookspath=[],

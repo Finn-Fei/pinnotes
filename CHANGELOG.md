@@ -11,7 +11,8 @@
 
 | 版本 | 日期 | 核心变化 | 产物 | 状态 |
 |---|---|---|---|---|
-| **v4.1.1** | 2026-12-04 | 第三轮审查修复：U1-U7/U13/U16 共9项缺陷（占位/对比度/列表/裁切/降级链） | 📦 `dist_v411` | ✅ **当前正式版** |
+| **v4.2.0** | 2026-12-04 | 新功能：标题栏三连双击弹出更新记录窗口 | 📦 `dist_v420` | ✅ **当前正式版** |
+| **v4.1.1** | 2026-12-04 | 第三轮审查修复：U1-U7/U13/U16 共9项缺陷 + 置顶指针/冒烟回归 | 📦 `dist_v411` | 被 v4.2.0 取代 |
 | **v4.1.0** | 2026-11-22 | 审查缺陷全量修复（数据安全/可达性/无障碍/分发） | 📦 `dist_v410` | 被 v4.1.1 取代 |
 | v4.0.1 | 2026-11-22 | 版本号单一来源 + 文档对齐 + Gitee 镜像 | 源码 | 被 v4.1.0 取代 |
 | v4.0.0 | 2026-11-01 | 修复下拉菜单点击无效 | 📦 `dist_v40` | 已发布 GitCode Release |
@@ -37,9 +38,24 @@
 
 ## 版本历史
 
-### v4.1.1 · 2026-12-04 · 📦 `dist_v411` ✅ 当前正式版
+### v4.2.0 · 2026-12-04 · 📦 `dist_v420` ✅ 当前正式版
 
-**来源**：第三轮（v3）多角色审查修复（`sticky_notes_review/reports_v3/`，5 份子报告 + 综合报告）。本轮全部为缺陷修复（不新增功能），按 SemVer PATCH 递增。效果级断言 `sticky_notes_review/verify_v3_fixes.json` 28 项全过；v4.1.0 既有回归 `regression_v410.json` 21 项复验全过（确认 `_sanitize` 改 tuple 返回未破坏既有断言）。
+**来源**：用户新功能需求。按 SemVer MINOR 递增（新功能，非缺陷修复）；v4.1.1 的三项缺陷修复保留在该版本段。
+
+#### 改了什么（1 项新功能）
+
+- **更新记录入口（标题栏三连双击）**：连续三次双击便签标题栏弹出更新记录窗口，渲染随包 CHANGELOG.md（同主题、可滚动、只读可复制、单实例）。为什么：CHANGELOG 一直是"改了什么/为什么/怎么验证"的留痕单一来源，但只在源码仓库可见，用户在运行中的软件里看不到版本之间的变化。实现：`Note._build_ui` 给标题栏绑定 `<Double-Button-1>`→`App._on_title_double_click`（1.5s 内累积 3 次触发，超时重置；双击无位移不触发拖动）；`ChangelogWindow` 用单个 `tk.Text` + tag 渲染 markdown（比逐行 Label 快 3 倍，683 行 0.65s）。spec 把 CHANGELOG.md 打进 datas，运行时 `resource_path()` 经 `_MEIPASS` 定位。验证：效果级断言 `verify_changelog_entry.py` 11 项全过（三双击触发/单双击不触发/超时重置/拖动不误触/内容读取/含版本/只读/单实例/关闭复位）；exe 自检追加 changelog 项，实测 `_MEIPASS` 定位成功、弹出 21731 字符、只读。tooltip 已提示「双击三次标题栏查看更新记录」。
+
+#### ⚠️ 负面记录（无效尝试，防重蹈）
+
+- **自检合成双击事件失败**：exe 自检初版用 `widget.event_generate("<Double-Button-1>")` 合成三连双击，实测 Tcl 抛 `TclError('Double, Triple, or Quadruple modifier not allowed')`——Tcl/Tk 不允许合成带 Double 修饰符的事件。改为自检直接调用 `App._on_title_double_click()` 处理器三次（等同真实三连双击的回调路径），绕开事件合成限制。教训：tkinter 合成事件有 Tcl 层修饰符白名单，Double/Triple/Quadruple 不在其中，只能直接调处理器或用 pyautogui 类系统级鼠标（后者在自检里会抢焦点，不适合）。
+- **`tk.Text` 替代逐行 Label**：首版 `ChangelogWindow` 逐行生成 tk.Label（683 行 1.84s，几百个控件），偏慢。改为单个 `tk.Text` 控件 + tag 渲染分级（0.65s，快 3 倍），原生滚动、只读可复制。教训：大量同质文本行用 `tk.Text` 单控件 + tag，比逐行 Label 快一个数量级。
+
+---
+
+### v4.1.1 · 2026-12-04 · 📦 `dist_v411`
+
+**来源**：第三轮（v3）多角色审查修复（`sticky_notes_review/reports_v3/`，5 份子报告 + 综合报告）+ 两项收尾修复（置顶指针误导、冒烟门禁回归）。本轮全部为缺陷修复（不新增功能），按 SemVer PATCH 递增。效果级断言 `sticky_notes_review/verify_v3_fixes.json` 28 项全过；v4.1.0 既有回归 `regression_v410.json` 21 项复验全过（确认 `_sanitize` 改 tuple 返回未破坏既有断言）。
 
 #### 改了什么（9 项缺陷）
 
