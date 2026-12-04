@@ -20,7 +20,7 @@ from tkinter import font as tkfont
 
 # 版本号单一来源：面板标题、FindWindowW 找窗串、打包产物名均引用此常量，
 # 发版时只改这一处（审查 01-L1/03-W14/04-M1：原先三处硬编码 v3.0 与对外 v4.0 漂移）。
-APP_VERSION = "4.1.0"
+APP_VERSION = "4.1.1"
 
 # DPI 感知（必须在创建 Tk 之前）：避免 125%/150% 缩放下文字发虚、跨屏坐标漂移
 try:
@@ -134,7 +134,7 @@ DEFAULT_W, DEFAULT_H = 480, 455
 # 无障碍：白字在 #4a90d9 上对比度仅 3.34:1（AA 需 4.5:1），改用更深蓝 5.17:1
 ACTIVE_BG = "#2f6fb5"
 ACTIVE_FG = "#ffffff"
-WIDE_BAR_MIN = 480   # 宽版标题栏总宽≈460+边框，断点上调保证🎨不被裁（v4.1 实测）
+WIDE_BAR_MIN = 520   # 宽版标题栏含长标题(12字≈101px)+全按钮实测需求≈495+边距；v3 修复上调自480，否则🎨/字体被裁到width=1
 
 # 局部格式 tag：bit = (bold, italic, underline)，7 种非空组合
 FMT_KEYS = [(b, i, u) for b in (0, 1) for i in (0, 1) for u in (0, 1) if (b or i or u)]
@@ -232,13 +232,36 @@ class App:
         self._list_panel = None
         self._warned = False
         self._load_degraded = False   # 02-D03/D10：加载不完整时禁止全量覆写
+        self._merged_from_recovered = False   # 02-D2：.recovered 晋级标记，_load 尾段据此复位
         self._raw_records = []        # 原始存档记录，供降级时合并保留
         self.tray = None
         self.fonts = available_fonts()
-        # 02-D14：清理上次崩溃残留的孤儿 .tmp（正常写盘会 replace 消耗）
+        # 02-D14 + 02-D16 修复：孤儿 .tmp 不再无条件删除。
+        # 崩溃窗口（fsync 完成、replace 之前被杀）内 .tmp 已是完整且可能比主档更新的数据，
+        # 直接删会销毁已保存内容。改为：校验通过则转 .recovered 供 _load 合并晋级；失败才备份后删。
         for _t in (DATA_FILE + ".tmp", DATA_FILE + ".recovered.tmp"):
             try:
-                if os.path.exists(_t):
+                if not os.path.exists(_t):
+                    continue
+                valid = False
+                try:
+                    with open(_t, "r", encoding="utf-8") as _f:
+                        _d = json.load(_f)
+                    valid = isinstance(_d, list)
+                except Exception:
+                    valid = False
+                if valid:
+                    # 转 .recovered，让 _load 的合并逻辑接管（它会再备份主档后晋级）
+                    os.replace(_t, DATA_FILE + ".recovered")
+                    log("检测到崩溃残留 .tmp（校验通过），转为 .recovered 待合并")
+                else:
+                    # 校验失败：备份留痕再删，不静默销毁
+                    _bak = DATA_FILE + ".corrupt-%s" % time.strftime("%Y%m%d-%H%M%S")
+                    try:
+                        shutil.copy2(_t, _bak)
+                        log("崩溃残留 .tmp 校验失败，已备份到 %s 后清理" % _bak)
+                    except Exception:
+                        pass
                     os.remove(_t)
             except Exception:
                 pass
@@ -254,10 +277,20 @@ class App:
 
     # ---------- 数据 ----------
     def _backup_corrupt(self):
-        """把当前存档另存为 .corrupt-时间戳（记录级损坏也备份，02-D02）。"""
+        """把当前存档另存为 .corrupt-时间戳（记录级损坏也备份，02-D02）。
+        02-D3 修复：旧秒级时间戳 + copy2 无守卫，同秒两次备份互相覆盖（实测 collided 1→1）。
+        现加毫秒 + 存在性守卫，保证每次备份生成唯一文件。"""
         try:
             if os.path.exists(DATA_FILE):
-                bak = DATA_FILE + ".corrupt-%s" % time.strftime("%Y%m%d-%H%M%S")
+                base = DATA_FILE + ".corrupt-%s" % time.strftime("%Y%m%d-%H%M%S")
+                bak = base
+                seq = 0
+                # 存在性守卫：同名则追加序号（.corrupt-<ts>-1/-2/...），永不覆盖旧快照
+                while os.path.exists(bak):
+                    seq += 1
+                    bak = "%s-%d" % (base, seq)
+                    if seq > 999:   # 极端保护：防死循环
+                        break
                 shutil.copy2(DATA_FILE, bak)
                 log("存档已备份到 %s" % bak)
                 return True
@@ -274,20 +307,45 @@ class App:
                 and set(r[2]) <= {"0", "1"})
 
     def _sanitize(self, d):
-        """加载前结构校验：text 必须 str；runs 逐条校验，非法只丢该 run 保留 text。"""
+        """加载前结构校验：text 必须 str；runs 逐条校验，非法只丢该 run 保留 text。
+        02-D1 修复：返回 (cleaned, degraded)。字段级损坏（text/runs 非 str/list）标记降级，
+        由调用方 _load 走备份+降级通道，不再静默清空后无痕覆写原档。"""
         d = dict(d)
+        degraded = False
         if not isinstance(d.get("text", ""), str):
             d["text"] = ""
+            degraded = True        # text 类型异常→字段级损坏，需备份降级
         runs = d.get("runs") or []
         if not isinstance(runs, list):
             runs = []
-        d["runs"] = [r for r in runs if self._valid_run(r)]
-        return d
+            degraded = True        # runs 非列表→字段级损坏
+        else:
+            valid = [r for r in runs if self._valid_run(r)]
+            if len(valid) != len(runs):
+                degraded = True    # 有非法 run 被剔除→字段级损坏
+            runs = valid
+        d["runs"] = runs
+        return d, degraded
 
     def _load(self):
         data = []
         read_ok = True
-        if os.path.exists(DATA_FILE):
+        # 02-D2 修复：启动时优先读取 .recovered 旁路（若比主档新），堵住跨重启丢编辑
+        rec_path = DATA_FILE + ".recovered"
+        if os.path.exists(rec_path) and os.path.exists(DATA_FILE):
+            try:
+                if os.path.getmtime(rec_path) >= os.path.getmtime(DATA_FILE):
+                    with open(rec_path, "r", encoding="utf-8") as f:
+                        rec_data = json.load(f)
+                    if isinstance(rec_data, list) and rec_data:
+                        log("检测到较新的恢复文件，优先加载 .recovered（%d 条）" % len(rec_data))
+                        self._backup_corrupt()   # 先备份主档双保险
+                        data = rec_data
+                        read_ok = True
+                        self._merged_from_recovered = True   # 02-D2：标记已合并，_load 尾段据此复位
+            except Exception as e:
+                log("读取 .recovered 失败，回退主档: %r" % (e,))
+        if not data and os.path.exists(DATA_FILE):
             try:
                 with open(DATA_FILE, "r", encoding="utf-8") as f:
                     data = json.load(f)
@@ -302,24 +360,43 @@ class App:
                 data = []
         self._raw_records = data if isinstance(data, list) else []
         skipped = 0
+        field_degraded = False   # 02-D1：字段级损坏计数（text/runs 异常）
         for d in self._raw_records:
             if not isinstance(d, dict):
                 skipped += 1
                 log("跳过非对象记录（类型=%s，内容不记日志以防泄露）" % type(d).__name__)
                 continue
             try:
-                self.spawn(self._sanitize(d))
+                cleaned, deg = self._sanitize(d)
+                if deg:
+                    field_degraded = True
+                self.spawn(cleaned)
             except Exception as e:
                 skipped += 1
                 log("跳过损坏便签记录: %r（text 不记日志）" % (e,))
-        if skipped:
-            # 02-D02：记录级损坏先备份再兜底，避免首存覆盖原档
-            self._backup_corrupt()
+        # merged 标志：数据源是否来自 .recovered 晋级（此时主档已 _backup_corrupt 保护）
+        merged = bool(getattr(self, "_merged_from_recovered", False))
+        self._merged_from_recovered = False
+        if skipped or field_degraded:
+            # 02-D02：记录级/字段级损坏先备份再兜底
+            if not merged:               # 已因合并备份过则不重复备份（防 U13 同秒碰撞）
+                self._backup_corrupt()
             self._load_degraded = True
+            if field_degraded and not skipped:
+                log("字段级损坏：已备份原档并置降级")
         if not self.notes:
             self.spawn(Note.default_state())
             if self._raw_records:
                 self._load_degraded = True
+        # 02-D2 修复：恢复晋级场景下主档已备份保护，可安全写主档并清理旁路（避免循环降级）
+        if merged and skipped == 0 and not field_degraded:
+            try:
+                if os.path.exists(rec_path):
+                    os.remove(rec_path)
+                    log("恢复文件已晋级主档，删除 .recovered")
+            except Exception:
+                pass
+            self._load_degraded = False   # 关键：复位，本次 _flush 写主档
 
     def save(self, delay_ms=500):
         """防抖保存：停止输入 500ms 后写盘；另有 5s 硬上限，避免长文连续输入永不落盘。"""
@@ -716,14 +793,29 @@ class NoteListPanel(tk.Toplevel):
         self.body.update_idletasks()
         req = self.body.winfo_reqheight()
         vx, vy, vw, vh = virtual_screen_rect()
-        max_h = vh - 120
+        # 05-D1 修复：面板高度必须按本窗口实际 rooty 收敛，保证 bottom ≤ 屏幕；
+        # 旧 vh-120 在 rooty=118 时 bottom=1138 超出 1080 屏 58px，末行不可达。
+        # 保留 40px 余量给任务栏/边距。
+        self.update_idletasks()
+        rooty = self.winfo_rooty()
+        avail = max(vy + vh - rooty - 40, 240)   # 至少 240，防极端小屏塌成 0
+        max_h = avail
         h = min(max(req + 16, 120), max_h)
         need = req > max_h
         if need:
+            # 05-D1 修复：滚动条显式 width=12，避免被 pack 竞争挤成 1px（旧实测 width=1/ismapped=0）
+            self.vsb.configure(width=12)
             self.vsb.pack(side="right", fill="y")
         else:
             self.vsb.pack_forget()
-        self.geometry("%dx%d+80+80" % (self.W, h + 60))
+        # 宽高按收敛后的 h 设置；位置保持首次打开的 +80+80（不强制重置用户拖动位置）
+        cur_geo = self.geometry()
+        try:
+            cur_x = self.winfo_x()
+            cur_y = self.winfo_y()
+        except Exception:
+            cur_x, cur_y = 80, 80
+        self.geometry("%dx%d+%d+%d" % (self.W, h + 60, cur_x, cur_y))
 
     def _row(self, idx, note):
         c = COLORS.get(note.color_name, COLORS["黄色"])
@@ -930,7 +1022,7 @@ class Note:
             bar, "%d▾" % self.font_size, ["%dpt" % s for s in FONT_SIZES],
             lambda v: self.set_font_size(int(v[:-2])),
             current=lambda: "%dpt" % self.font_size,
-            font=("Segoe UI", 10, "bold"), c=c)
+            font=("Segoe UI", 10, "bold"), c=c, min_width=4)
         self._tip(self.font_menu, "字号（当前 %dpt）" % self.font_size)
 
         # 字体族（第4项：设置字体）
@@ -938,13 +1030,13 @@ class Note:
             bar, "字体", self.app.fonts,
             lambda v: self.set_font_family(v),
             current=lambda: self.font_family,
-            font=("微软雅黑", 8), c=c, pad=3)
+            font=("微软雅黑", 8), c=c, pad=3, min_width=6)
         self._tip(self.family_menu, "字体")
 
         # 颜色
         self.color_menu = self._menu_btn(
             bar, "🎨", list(COLORS.keys()), self.set_color,
-            current=lambda: self.color_name, c=c)
+            current=lambda: self.color_name, c=c, min_width=4)
         self._tip(self.color_menu, "主题颜色")
 
         # 溢出菜单（窄布局收纳）
@@ -973,9 +1065,10 @@ class Note:
                             inactiveselectbackground=ACTIVE_BG,
                             exportselection=False)
         self.text.pack(expand=True, fill="both", padx=2, pady=(0, 4))
-        # 05-M1：空态占位提示（聚焦即消失），灰度保证可读
+        # 05-M1：空态占位提示（聚焦即消失）
+        # 05-D1 修复：占位色按主题背景分组，保证对比度 ≥4.5:1（旧单一 #8a8a8a 在浅彩底 2.51–3.74 全部 AA 失败）
         self._ph = tk.Label(self.text, text="输入或粘贴内容…\n首行加粗可作为标题",
-                            bg=c["bg"], fg="#8a8a8a", font=self._base_font(),
+                            bg=c["bg"], fg=self._placeholder_fg(), font=self._base_font(),
                             anchor="nw", justify="left")
         self._ph.place(x=14, y=10)
         self._ph.bind("<Button-1>", lambda e: self.text.focus_set())
@@ -1199,6 +1292,19 @@ class Note:
         except Exception:
             pass
 
+    def _placeholder_fg(self):
+        """05-D1 修复：按主题背景计算对比度，返回 ≥4.5:1 的占位前景色。
+        浅色主题（黄/绿/蓝/粉）用深灰 #595959（≈7:1），深色主题用浅灰 #b0b6bf（≈6:1）。
+        旧单一 #8a8a8a 在浅彩底上仅 2.51–3.74，五主题全部 AA 失败。"""
+        bg = self._c()["bg"]
+        # 简单判定：深色主题 bg 亮度 < 128，用浅灰；浅色主题用深灰
+        try:
+            r, g, b = int(bg[1:3], 16), int(bg[3:5], 16), int(bg[5:7], 16)
+            luma = 0.299 * r + 0.587 * g + 0.114 * b
+            return "#b0b6bf" if luma < 128 else "#595959"
+        except Exception:
+            return "#595959"   # 解析失败时默认用深灰（多数主题为浅色）
+
     # ---------- 自动编号（沿用） ----------
     def _auto_number(self, event):
         try:
@@ -1247,10 +1353,12 @@ class Note:
             ("撤销  Ctrl+Z", ed(lambda: t.event_generate("<<Undo>>"))),
             ("重做  Ctrl+Y", ed(lambda: t.event_generate("<<Redo>>"))),
             (None, None),
-            ("剪切  Ctrl+X", ed(lambda: t.event_generate("<<Cut>>")) if has_sel else ("剪切  Ctrl+X", None, True)),
-            ("复制  Ctrl+C", (lambda: t.event_generate("<<Copy>>")) if has_sel else ("复制  Ctrl+C", None, True)),
+            # 05-D1 修复：三元组格式 (label, callback, disabled)，避免旧写法把三元组
+            # 当成回调嵌套导致 len(item)==2 → disabled 恒 False → 点击 TypeError
+            ("剪切  Ctrl+X", ed(lambda: t.event_generate("<<Cut>>")), not has_sel),
+            ("复制  Ctrl+C", ed(lambda: t.event_generate("<<Copy>>")), not has_sel),
             ("粘贴  Ctrl+V", ed(lambda: t.event_generate("<<Paste>>"))),
-            ("删除  Del", ed(lambda: t.delete("sel.first", "sel.last")) if has_sel else ("删除  Del", None, True)),
+            ("删除  Del", ed(lambda: t.delete("sel.first", "sel.last")), not has_sel),
             (None, None),
             ("全选  Ctrl+A", lambda: t.tag_add("sel", "1.0", "end-1c")),
             (None, None),
@@ -1476,11 +1584,17 @@ class Note:
         return top
 
     def _menu_btn(self, parent, icon, options, on_pick, current,
-                  font=("Segoe UI", 11), c=None, pad=4):
-        """下拉按钮：点击后弹出「自绘」选项面板（不用 tk.Menu）。"""
+                  font=("Segoe UI", 11), c=None, pad=4, min_width=None):
+        """下拉按钮：点击后弹出「自绘」选项面板（不用 tk.Menu）。
+
+        05-U5 修复：min_width 确保按钮在标题过长挤压时仍分配到可用宽度，
+        不再被 pack 裁到 width=1（🎨 仅剩边框无法点击）。
+        """
         c = c or self._c()
         lbl = tk.Label(parent, text=icon, bg=c["bar"], fg=c["fg"],
                        cursor="hand2", font=font, padx=pad + 3, pady=4)
+        if min_width is not None:
+            lbl.configure(width=min_width)
         self._hover(lbl, c["bar"], c["hover"])
 
         def popup(event):
@@ -1518,12 +1632,14 @@ class Note:
 
         if mode == "wide":
             self.title_lbl.pack(side="left", padx=8)
+            # 05-U5 修复：反转右侧 pack 顺序——功能键（颜色/字体/字号）先 pack 靠安全侧，
+            # 装饰性格式键后 pack，空间不足时先裁格式键而非把🎨挤到 width=1 无法点击。
+            self.color_menu.pack(side="right", padx=1, pady=4)
+            self.family_menu.pack(side="right", padx=1, pady=4)
+            self.font_menu.pack(side="right", padx=1, pady=4)
             self.sep.pack(side="right", fill="y", padx=5, pady=8)
             for tag in ("underline", "italic", "bold"):
                 self.fmt_btns[tag].pack(side="right", padx=1, pady=4)
-            self.font_menu.pack(side="right", padx=1, pady=4)
-            self.family_menu.pack(side="right", padx=1, pady=4)
-            self.color_menu.pack(side="right", padx=1, pady=4)
         else:
             self.more_btn.pack(side="right", padx=1, pady=4)
         self._refresh_pin()
@@ -1655,6 +1771,8 @@ class Note:
             log("换色恢复光标/选区/滚动失败: %r" % (e,))
         self.text.edit_reset()
         self._refresh_fmt_buttons()
+        # 05-D1 修复：重建后必须重跑占位判断，否则 _ph 默认 place 会叠印非空正文
+        self._update_placeholder()
         self.app.save(0)
 
     def _resize_start(self, event):

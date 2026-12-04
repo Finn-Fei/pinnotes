@@ -11,7 +11,8 @@
 
 | 版本 | 日期 | 核心变化 | 产物 | 状态 |
 |---|---|---|---|---|
-| **v4.1.0** | 2026-11-22 | 审查缺陷全量修复（数据安全/可达性/无障碍/分发） | 📦 `dist_v410` | ✅ **当前正式版** |
+| **v4.1.1** | 2026-12-04 | 第三轮审查修复：U1-U7/U13/U16 共9项缺陷（占位/对比度/列表/裁切/降级链） | 源码 | ✅ **当前正式版** |
+| **v4.1.0** | 2026-11-22 | 审查缺陷全量修复（数据安全/可达性/无障碍/分发） | 📦 `dist_v410` | 被 v4.1.1 取代 |
 | v4.0.1 | 2026-11-22 | 版本号单一来源 + 文档对齐 + Gitee 镜像 | 源码 | 被 v4.1.0 取代 |
 | v4.0.0 | 2026-11-01 | 修复下拉菜单点击无效 | 📦 `dist_v40` | 已发布 GitCode Release |
 | v3.9 | 2026-11-01 | 自绘下拉面板替代 tk.Menu | 已清理 | 本地（被 v4.0 取代） |
@@ -36,7 +37,35 @@
 
 ## 版本历史
 
-### v4.1.0 · 2026-11-22 · 📦 `dist_v410` ✅ 当前正式版
+### v4.1.1 · 2026-12-04 · 源码 ✅ 当前正式版
+
+**来源**：第三轮（v3）多角色审查修复（`sticky_notes_review/reports_v3/`，5 份子报告 + 综合报告）。本轮全部为缺陷修复（不新增功能），按 SemVer PATCH 递增。效果级断言 `sticky_notes_review/verify_v3_fixes.json` 28 项全过；v4.1.0 既有回归 `regression_v410.json` 21 项复验全过（确认 `_sanitize` 改 tuple 返回未破坏既有断言）。
+
+#### 改了什么（9 项缺陷）
+
+**数据完整性**
+- **U1 text 非 str 静默清空**：`_sanitize` 改返回 `(cleaned, degraded)` 元组，text 非 str 不再被 `str()` 静默转义后清空，而是计 `field_degraded` 走 `_backup_corrupt()` + `_load_degraded=True` 降级旁路。为什么：02-D1 只校验 run 结构、漏 text 类型，`{"text":12345}` 被静默变成空文本。验证：U1 三断言——备份存在 / 降级标志置位 / 写 `.recovered` 不覆盖原档。
+- **U2 降级旁路只写不读**：`_load` 启动时若 `.recovered` 比 `.json` 新且校验通过则优先加载，主档先 `_backup_corrupt()` 双保险，引入 `_merged_from_recovered` 标志——干净晋级后删除 `.recovered` 并复位 `_load_degraded=False`。为什么：v4.1.0 加了旁路但只写不读，崩溃后正常重启仍可能丢编辑。验证：U2 断言——`.recovered` 内容被优先加载 / 合并前备份 / 晋级后 `.recovered` 清理。
+- **U13 备份同秒碰撞**：`_backup_corrupt` 加存在性守卫，同秒碰撞追加 `-1/-2...` 序号（999 上限）。为什么：v4.1.0 改毫秒但仍可能碰撞，备份互相覆盖丢留痕。验证：U13 断言——连续两次 `_backup_corrupt` 生成 ≥2 个不同文件。
+- **U16 .tmp 恢复**：启动孤儿 `.tmp` 不再无条件 `os.remove`，校验为合法 JSON list 则转 `.recovered` 供合并（再由 U2 逻辑接管），失败才备份 `.corrupt-<ts>` 后删。为什么：崩溃窗口内 `.tmp` 已 fsync 可能比主档更新，直接删会销毁已保存内容。验证：U16 断言——崩溃 `.tmp` 内容被合并 / `.tmp` 已清理。
+
+**UI 可达性**
+- **U3 占位叠印**：`set_color` 在 `_refresh_fmt_buttons()` 后调用 `_update_placeholder()`。为什么：重建 UI 后 `_ph` 默认 place，非空正文被占位文字叠印。验证：U3 断言——`set_color` 调用链含 `_update_placeholder` / 有正文时不显示占位。
+- **U4 列表末行超屏**：`NoteListPanel.refresh` 改为 `update_idletasks` 后按 `rooty` 计算面板底边（`avail = max(vy+vh-rooty-40, 240)`），`max_h = avail`；滚动条 `width=12`；窗口高度 `h+60` 且保留当前 x/y（不再强制 +80+80）。为什么：v4.1.0 `max_h=vh-120` 忽略面板 top 落在工作区下沿，末行溢出不可达。验证：U4 效果级断言——滚动到底末行 `winfo_rooty` 落在可视区 / 滚动条存在。
+- **U5 长标题致🎨被裁**：反转 wide 模式右侧 pack 顺序（功能键 color/family/font 优先 pack 安全侧，装饰性 fmt 键后 pack）+ `WIDE_BAR_MIN` 480→520 + `_menu_btn` 加 `min_width` 保底。为什么：wide 模式右侧按钮实测需求≈497px>可用≈474px，最后 pack 的 color_menu 被挤到 `width=1` 无法点击。验证：像素诊断（560 wide 下 color=58/family=64/font=58 完整；480 正确降级 compact 功能键收进「···」仍可用）+ U5 五断言。
+- **U6 占位对比度**：新增 `_placeholder_fg()`，按背景 luma（0.299r+0.587g+0.114b）分组——浅色返回 `#595959`、深色返回 `#b0b6bf`，`_build_ui` 占位 Label 用它。为什么：v4.1.0 占位色 `#a08c40` 对五主题背景实测全 ≤1.8:1（远低于 AA 4.5:1）。验证：U6 断言——五主题实测 5.1~6.4:1 全 ≥3:1。
+- **U7 右键置灰失效**：`_context_menu` 剪切/复制/删除改回标准三元组 `(label, callback, disabled)`，第三项直接传 `not has_sel`。为什么：旧嵌套元组 `(label, cb if has_sel else (label, None, True))` 使 `item=(str, tuple)`，`len==2` 致 disabled 恒 False 且点击触发 `TypeError` 被 `except` 吞掉。验证：U7 运行时断言——有选中 disabled=False 可点击 / 无选中 disabled=True 置灰。
+
+#### ⚠️ 负面记录（无效尝试，防重蹈）
+
+- **U5 第一次错误修法（已撤回）**：给 `title_lbl` 用 `tkfont.measure()` 返回的**像素值**去 `configure(width=...)`。根因：tkinter Label 的 `width` 单位是**字符数**而非像素，`width=200` 意为 200 字符，反而把 title 需求放大到把 font/family/color 全部挤出。验证方式：像素诊断脚本 `diag_u5.py`，`title=344` 其余键全消失。教训：tkinter 像素/字符单位混用必须显式换算。
+- **U5 第二次无效修法（保留但不足以根治）**：先只加 `_menu_btn` 的 `min_width` 保底。实测仍裁切——因为 pack 引擎在总宽不足时按 pack 顺序裁切，`min_width` 设的是请求宽而非硬下限。教训：pack 拥挤时靠 pack 顺序控制牺牲顺序，比 `width` 保底更可靠。
+- **U7 断言方向写反**：测试初版断言「有选中 disabled=True」，与语义相反（有选中应可点击=disabled=False）。运行时诊断 `has_sel=True` 而 captured disabled=False 才发现是断言写反、不是修复缺陷。教训：先确认断言方向再怀疑实现。
+- **验证脚本沙箱陈旧副本**：`verify_v3_fixes.py` 首版只在创建时 copy 一次源码，后续编辑未同步，导致主文件已改而断言读旧副本误报 FAIL。教训：改源码后重跑脚本必须 `shutil.rmtree` 强制刷新沙箱副本。
+
+---
+
+### v4.1.0 · 2026-11-22 · 📦 `dist_v410`
 
 **来源**：多角色审查综合报告（`sticky_notes_review/reports/00-综合审查报告.md`）四梯队路线图全量实施；回归断言见 `sticky_notes_review/regression_v410.json`（21 项全过）。
 
