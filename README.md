@@ -66,7 +66,8 @@ Windows 自带便签无法置顶，被其他窗口一盖就找不到了。钉子
 
 ## 快速开始
 
-1. 下载 Release 附件 `钉子便签v4.2.0.exe`（或本地构建产物 `dist_v420/钉子便签v4.2.0.exe`）
+1. 下载 [Release](https://github.com/Finn-Fei/pinnotes/releases/tag/v4.2.0) 附件 `PinNotes-v4.2.0-win64.exe`（或本地构建产物 `dist_v420/钉子便签v4.2.0.exe`）
+   > SHA256：`185068da98b72d2a554bc4a78e513cdf36a363905e4448ebf9462256ad9f3493`
 2. 双击运行（首次启动约 2–3 秒，单文件需解压）
 3. 直接在便签里输入内容即可，无需任何配置
 
